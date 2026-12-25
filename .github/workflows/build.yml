@@ -1,0 +1,47 @@
+name: Build PS5 payload
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PS5_PAYLOAD_SDK: ${{ runner.temp }}/ps5-payload-sdk
+    steps:
+      - name: Check out payload
+        uses: actions/checkout@v4
+
+      - name: Check out pinned PS5 Payload SDK
+        uses: actions/checkout@v4
+        with:
+          repository: ps5-payload-dev/sdk
+          ref: dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0
+          path: sdk
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bash clang-18 lld-18 llvm-18-dev llvm-18-tools wget cmake meson pkg-config python3-pyelftools
+
+      - name: Build and install pinned SDK
+        run: |
+          make -C sdk DESTDIR="$PS5_PAYLOAD_SDK" install
+          PS5_PAYLOAD_SDK="$PS5_PAYLOAD_SDK" sdk/libcxx.sh
+
+      - name: Build ploader.elf
+        run: make
+
+      - name: Upload payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ploader-elf
+          path: ploader.elf
+          if-no-files-found: error
+          retention-days: 30
