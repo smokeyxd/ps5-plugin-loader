@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      PS5_PAYLOAD_SDK: ${{ runner.temp }}/ps5-payload-sdk
+      PS5_PAYLOAD_SDK: /tmp/ps5-payload-sdk
     steps:
       - name: Check out payload
         uses: actions/checkout@v4
