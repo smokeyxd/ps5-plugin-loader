@@ -2647,7 +2647,10 @@ int main()
 	signal(SIGSEGV, SIG_DFL);
 	signal(SIGBUS, SIG_DFL);
 
+	mkdir(kPluginDir, 0777);
+
 	if (!acquire_lock()) {
+		notify("Can't start: already running? If not, delete %s", kLockPath);
 		printf("another ploader is running, or the lock is held: %s\n", kLockPath);
 		return 0;
 	}

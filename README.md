@@ -69,7 +69,7 @@ main_thread = true
 | Can't use `/data` / plugin falls back to defaults | Set `expose_data = true`; the log should show `bind: /data mounted at /mnt/sandbox/<TITLE>_xxx/data`. |
 | Plugin needs UI or login flow | Set `main_thread = true`; the log shows `main: hijacking rip=...`. Note the load is synchronous, the game freezes until the plugin's init returns. |
 | Injection too early | Increase `delay_ms`. |
-| ploader exits immediately | Another instance is running, check `/data/plugins/ploader.lock`. |
+| "Can't start: already running?" | Another instance is running. If not, delete `/data/plugins/ploader.lock`, it can be left over from a crash. |
 
 ---
 
