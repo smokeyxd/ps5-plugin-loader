@@ -350,6 +350,10 @@ namespace {
 			g_stop = 1;
 			return {};
 		}
+		if (path == "/clear") {
+			log_clear();
+			return {};
+		}
 		adopt_old_config();
 
 		if (path == "/add") {
@@ -418,6 +422,31 @@ namespace {
 		return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
 	}
 
+	std::string last_run()
+	{
+		std::string text = log_tail();
+		auto line_start = [&](size_t at) {
+			size_t end_of_previous = at == 0 ? std::string::npos : text.rfind('\n', at - 1);
+			return end_of_previous == std::string::npos ? 0 : end_of_previous + 1;
+		};
+
+		size_t game = text.rfind(std::string(kLogGameFound) + ", game version ");
+		size_t session = text.rfind(kLogSeparator, game);
+		if (session == std::string::npos)
+			return game == std::string::npos ? text : text.substr(line_start(game));
+		session = line_start(session);
+		if (game == std::string::npos)
+			return text.substr(session);
+
+		game = line_start(game);
+		size_t next_session = text.find(kLogSeparator, game);
+		size_t end = next_session == std::string::npos ? text.size() : line_start(next_session);
+
+		size_t setup_end = text.find(" web: ", session);
+		setup_end = setup_end == std::string::npos ? game : std::min(game, line_start(setup_end));
+		return text.substr(session, setup_end - session) + text.substr(game, end - game);
+	}
+
 	bool serve(int fd, const std::string& request)
 	{
 		std::string line = request.substr(0, request.find("\r\n"));
@@ -450,7 +479,7 @@ namespace {
 			if (path == "/state")
 				respond(fd, "200 OK", state_json(), "application/json");
 			else if (path == "/log")
-				respond(fd, "200 OK", log_tail());
+				respond(fd, "200 OK", query == "last" ? last_run() : log_tail());
 			else
 				respond(fd, "404 Not Found", "Not found");
 			return false;

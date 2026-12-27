@@ -53,6 +53,7 @@ extern "C" {
 	int  kernel_proc_getpaddr(pid_t pid, intptr_t addr, intptr_t* paddr, size_t* len);
 	int  kernel_dynlib_find_handle(pid_t pid, intptr_t addr, uint32_t* handle);
 	intptr_t kernel_get_vmem_entry(pid_t pid, intptr_t addr);
+	int  kernel_dynlib_path(pid_t pid, uint32_t handle, char* path, size_t size);
 	extern intptr_t KERNEL_ADDRESS_DMAP_BASE;
 }
 
@@ -101,6 +102,11 @@ namespace {
 	constexpr long kBusyTickMs = 50;
 	constexpr long kSearchTickMs = 250;
 	constexpr long kPlayTickMs = 500;
+	constexpr long kTraceTickMs = 10;
+	constexpr long kTraceMs = 120000;
+	constexpr long kTraceRetryMs = 1000;
+	constexpr int  kTraceShown = 12;
+	constexpr int  kTraceFaults = 20000;
 	constexpr long kPlayScanMs = 2000;
 	constexpr long kConfigCheckMs = 1000;
 	constexpr long kRetryMs = 50;
@@ -125,6 +131,8 @@ namespace {
 	constexpr long kShortWaitMs = 30000;
 	constexpr long kSoonMs = 60000;
 	constexpr size_t kMaxConsoleLog = 128 * 1024;
+	constexpr const char* kLogSeparator = "================================================================";
+	constexpr const char* kLogGameFound = " found";
 	constexpr int  kCrashReportLines = 400;
 	constexpr int  kMaxDataDepth = 12;
 	constexpr int  kMaxDataEntries = 200000;
@@ -2207,6 +2215,10 @@ namespace {
 		g_watch.pid = -1;
 	}
 
+	bool is_tracing();
+	void trace_tick();
+	void explain_fault(bool crashed, GameEnd& end);
+
 	void watch_start(pid_t pid, const std::string& plugin)
 	{
 		if (!g_options.verbose || !g_options.debug_log)
@@ -2283,6 +2295,7 @@ namespace {
 
 	void watch_tick()
 	{
+		trace_tick();
 		if (g_watch.pid < 0)
 			return;
 		copy_console_log(false);
@@ -2296,6 +2309,7 @@ namespace {
 
 			end_repeats();
 			explain_crash(g_watch.crash, g_last_end);
+			explain_fault(!g_watch.crash.signal.empty(), g_last_end);
 			if (g_watch.crashed_ms != 0)
 				g_last_end.after_s = (g_watch.crashed_ms - g_watch.started_ms + 500) / 1000;
 			logf("verbose: done watching, %s", g_last_end.crash.empty() ? "the console did not report a crash"
@@ -2311,7 +2325,7 @@ namespace {
 		}
 	}
 
-	int call_ptrace(int request, pid_t pid, caddr_t addr, int data)
+	int call_as_debugger(int number, long arg1, long arg2, void* arg3 = nullptr, int arg4 = 0)
 	{
 		pid_t self = getpid();
 		static int warned = 0;
@@ -2326,11 +2340,21 @@ namespace {
 		}
 
 		kernel_set_ucred_authid(self, kAuthidDebugger);
-		int rc = (int)syscall(SYS_ptrace, request, pid, addr, data);
+		int rc = (int)syscall(number, arg1, arg2, arg3, arg4);
 		int saved_errno = errno;
 		kernel_set_ucred_authid(self, saved);
 		errno = saved_errno;
 		return rc;
+	}
+
+	int call_ptrace(int request, pid_t pid, caddr_t addr, int data)
+	{
+		return call_as_debugger(SYS_ptrace, request, pid, addr, data);
+	}
+
+	int signal_as_debugger(pid_t pid, int signal)
+	{
+		return call_as_debugger(SYS_kill, pid, signal);
 	}
 
 	int wait_for_stop(pid_t pid, int* status, long timeout_ms)
@@ -2365,10 +2389,9 @@ namespace {
 
 	// Doesn't give up early: a game that is still attached when ploader leaves stays
 	// frozen.
-	int remote_detach(Session& session)
+	int remote_detach(Session& session, int signal = 0)
 	{
 		long started = now_ms();
-		int signal = 0;
 
 		while (call_ptrace(PT_DETACH, session.pid, nullptr, signal) != 0) {
 			if (errno == ESRCH || !process_is_alive(session.pid))
@@ -2431,16 +2454,6 @@ namespace {
 			? first : session.reporter;
 	}
 
-	int remote_write(pid_t pid, const void* src, intptr_t dst, size_t len)
-	{
-		struct ptrace_io_desc io = {};
-		io.piod_op = PIOD_WRITE_D;
-		io.piod_offs = (void*)dst;
-		io.piod_addr = (void*)src;
-		io.piod_len = len;
-		return call_ptrace(PT_IO, pid, (caddr_t)&io, 0) == 0 && io.piod_len == len ? 0 : -1;
-	}
-
 	int remote_read_running(pid_t pid, intptr_t src, void* dst, size_t len)
 	{
 		uint8_t* out = (uint8_t*)dst;
@@ -2466,6 +2479,272 @@ namespace {
 		}
 
 		return done == len ? 0 : kernel_proc_copyout(pid, src, dst, len);
+	}
+
+	// Some menus catch their own crash and then end the game, so the PS5 never reports
+	// the real error. That's why ploader stays attached as a debugger for a while when
+	// the verbose log is on.
+	struct Trace {
+		pid_t pid = -1;
+		long started_ms = 0;
+		intptr_t game = 0;
+		int faults = 0;
+		int shown = 0;
+		bool gave_up = false;
+		bool stopping = false;
+		long retry_at_ms = 0;
+		std::set<uint64_t> places;
+		std::string what;
+		std::string file;
+		uint64_t address = 0;
+	};
+
+	Trace g_trace;
+
+	bool is_tracing()
+	{
+		return g_trace.pid >= 0;
+	}
+
+	std::string place_text(pid_t pid, uint64_t address, std::string* file = nullptr)
+	{
+		uint32_t handle = 0;
+		char path[256] = {};
+
+		if (kernel_dynlib_find_handle(pid, (intptr_t)address, &handle) != 0)
+			return format("%#lx", (unsigned long)address);
+		if (kernel_dynlib_path(pid, handle, path, sizeof(path) - 1) != 0 || !path[0])
+			snprintf(path, sizeof(path), "module %u", handle);
+		if (file)
+			*file = file_name(path);
+		return format("%s+%#lx", file_name(path),
+			(unsigned long)(address - (uint64_t)kernel_dynlib_mapbase_addr(pid, handle)));
+	}
+
+	std::string fault_text(const struct __siginfo& info)
+	{
+		switch (info.si_trapno) {
+		case 1:
+			return "invalid instruction";
+		case 3:
+			return "breakpoint";
+		case 9:
+			return "protection fault, the address makes no sense";
+		case 12:
+			if ((unsigned long)info.si_addr < 0x10000)
+				return format("a pointer that was never set (0x%lx)", (unsigned long)info.si_addr);
+			return format("page fault, %#lx %s", (unsigned long)info.si_addr,
+				info.si_code == SEGV_MAPERR ? "does not exist" : "may not be used like that");
+		case 18:
+			return "division by zero";
+		}
+		return format("signal %d, trap %d, address %#lx", info.si_signo, info.si_trapno, (unsigned long)info.si_addr);
+	}
+
+	std::string callers_text(pid_t pid, const struct reg& regs)
+	{
+		std::string text;
+		uint64_t frame = (uint64_t)regs.r_rbp;
+
+		for (int i = 0; i < 10; i++) {
+			uint64_t pair[2] = {};
+
+			if (frame < 0x10000 || (frame & 7) != 0 ||
+				remote_read_running(pid, (intptr_t)frame, pair, sizeof(pair)) != 0 || pair[1] < 0x10000)
+				break;
+			text += (text.empty() ? "" : " < ") + place_text(pid, pair[1]);
+			if (pair[0] <= frame)
+				break;
+			frame = pair[0];
+		}
+		return text.empty() ? "unknown" : text;
+	}
+
+	bool note_fault(int signal)
+	{
+		struct ptrace_lwpinfo info = {};
+		struct reg regs = {};
+		pid_t pid = g_trace.pid;
+
+		if (call_ptrace(PT_LWPINFO, pid, (caddr_t)&info, sizeof(info)) != 0 ||
+			call_ptrace(PT_GETREGS, info.pl_lwpid, (caddr_t)&regs, 0) != 0)
+			return true;
+
+		const struct __siginfo& cause = info.pl_siginfo;
+		bool known = (info.pl_flags & PL_FLAG_SI) != 0;
+
+		if (known && (cause.si_code == SI_LWP || cause.si_code == SI_USER)) {
+			logf("trace: thread %d \"%.*s\" was sent signal %d by the program itself, at %s < %s", (int)info.pl_lwpid,
+				(int)sizeof(info.pl_tdname), info.pl_tdname, signal, place_text(pid, (uint64_t)regs.r_rip).c_str(),
+				callers_text(pid, regs).c_str());
+			g_trace.gave_up = g_trace.faults > 0;
+			return false;
+		}
+
+		g_trace.faults++;
+		g_trace.file.clear();
+		g_trace.what = known ? fault_text(cause) : format("signal %d", signal);
+		g_trace.address = known && cause.si_trapno == 12 ? (uint64_t)cause.si_addr : 0;
+		std::string place = place_text(pid, (uint64_t)regs.r_rip, &g_trace.file);
+
+		// Plugins that probe addresses cause the same fault over and over.
+		if (g_trace.shown >= kTraceShown || !g_trace.places.insert((uint64_t)regs.r_rip).second)
+			return g_trace.faults < kTraceFaults;
+		g_trace.shown++;
+
+		uint8_t code[16] = {};
+		std::string bytes;
+		if (remote_read_running(pid, (intptr_t)regs.r_rip, code, sizeof(code)) == 0) {
+			for (uint8_t byte : code)
+				bytes += format("%02x ", byte);
+		}
+
+		logf("trace: fault %d %ld ms after the start, thread %d \"%.*s\": %s", g_trace.faults,
+			now_ms() - g_trace.started_ms, (int)info.pl_lwpid, (int)sizeof(info.pl_tdname), info.pl_tdname,
+			g_trace.what.c_str());
+		logf("trace:   at %s < %s", place.c_str(), callers_text(pid, regs).c_str());
+		logf("trace:   code %s", bytes.empty() ? "cannot be read" : bytes.c_str());
+		logf("trace:   rax=%lx rbx=%lx rcx=%lx rdx=%lx rsi=%lx rdi=%lx rbp=%lx rsp=%lx", regs.r_rax, regs.r_rbx,
+			regs.r_rcx, regs.r_rdx, regs.r_rsi, regs.r_rdi, regs.r_rbp, regs.r_rsp);
+		logf("trace:   r8=%lx r9=%lx r10=%lx r11=%lx r12=%lx r13=%lx r14=%lx r15=%lx", regs.r_r8, regs.r_r9,
+			regs.r_r10, regs.r_r11, regs.r_r12, regs.r_r13, regs.r_r14, regs.r_r15);
+		return true;
+	}
+
+	int read_signal(int status, bool& more)
+	{
+		int signal = WSTOPSIG(status);
+
+		switch (signal) {
+		case SIGSEGV: case SIGBUS: case SIGILL: case SIGFPE: case SIGSYS: case SIGABRT:
+			more = note_fault(signal);
+			return signal;
+		case SIGTRAP: {
+			// Breakpoints of the plugin itself have to reach the plugin.
+			struct ptrace_lwpinfo info = {};
+			if (call_ptrace(PT_LWPINFO, g_trace.pid, (caddr_t)&info, sizeof(info)) != 0 ||
+				!(info.pl_flags & PL_FLAG_SI) || info.pl_siginfo.si_trapno != 3)
+				return 0;
+			more = note_fault(signal);
+			return signal;
+		}
+		case SIGSTOP:
+			return 0;
+		}
+		return signal;
+	}
+
+	void trace_lost()
+	{
+		logf("trace: the game is gone, %d fault%s", g_trace.faults, g_trace.faults == 1 ? "" : "s");
+		g_trace.pid = -1;
+	}
+
+	void leave_stopped_game(const char* why, int signal)
+	{
+		Session session;
+		session.pid = g_trace.pid;
+		g_trace.pid = -1;
+		if (remote_detach(session, signal) == 0)
+			logf("trace: %s, %d fault%s", why, g_trace.faults, g_trace.faults == 1 ? "" : "s");
+	}
+
+	// PT_DETACH only works on a stopped game.
+	void trace_stop(const char* why, long timeout_ms = 2000)
+	{
+		if (!is_tracing() || now_ms() < g_trace.retry_at_ms)
+			return;
+
+		long until = now_ms() + timeout_ms;
+		bool more = true;
+
+		if (!g_trace.stopping && signal_as_debugger(g_trace.pid, SIGSTOP) != 0) {
+			if (errno == ESRCH)
+				trace_lost();
+			else
+				logf("trace: cannot stop the game (errno %d)", errno);
+			g_trace.retry_at_ms = now_ms() + kTraceRetryMs;
+			return;
+		}
+		g_trace.stopping = true;
+
+		for (long left = timeout_ms; left > 0; left = until - now_ms()) {
+			int status = 0;
+			int stopped = wait_for_stop(g_trace.pid, &status, left);
+
+			if (stopped < 0)
+				return trace_lost();
+			if (stopped == 0)
+				break;
+			if (WSTOPSIG(status) == SIGSTOP)
+				return leave_stopped_game(why, 0);
+			call_ptrace(PT_CONTINUE, g_trace.pid, (caddr_t)1, read_signal(status, more));
+		}
+		g_trace.retry_at_ms = now_ms() + kTraceRetryMs;
+	}
+
+	void trace_start(Session& session)
+	{
+		g_trace = Trace();
+		g_trace.game = kernel_dynlib_mapbase_addr(session.pid, 0);
+		g_trace.started_ms = now_ms();
+		if (call_ptrace(PT_CONTINUE, session.pid, (caddr_t)1, 0) != 0) {
+			logf("trace: not possible (errno %d)", errno);
+			remote_detach(session);
+			return;
+		}
+		g_trace.pid = session.pid;
+	}
+
+	void trace_tick()
+	{
+		// The whole game stands still until a signal is answered, so don't leave after
+		// the first one.
+		for (int i = 0; is_tracing() && i < 256; i++) {
+			int status = 0;
+			int stopped = wait_for_stop(g_trace.pid, &status, i == 0 ? 0 : 2);
+
+			if (stopped == 0)
+				break;
+			if (stopped < 0)
+				return trace_lost();
+
+			bool more = true;
+			bool asked_for = g_trace.stopping && WSTOPSIG(status) == SIGSTOP;
+			int signal = read_signal(status, more);
+
+			if (asked_for)
+				return leave_stopped_game("done", 0);
+			if (!more) {
+				return leave_stopped_game(g_trace.gave_up ? "the plugin gave up by itself" : "leaving the game alone", signal);
+			}
+			if (call_ptrace(PT_CONTINUE, g_trace.pid, (caddr_t)1, signal) != 0 && errno != ESRCH) {
+				return leave_stopped_game("the game did not run on", signal);
+			}
+		}
+		if (is_tracing() && now_ms() - g_trace.started_ms >= kTraceMs)
+			trace_stop("done");
+	}
+
+	void explain_fault(bool crashed, GameEnd& end)
+	{
+		if (g_trace.faults == 0 || (!g_trace.gave_up && !crashed))
+			return;
+
+		end.crash = g_trace.what;
+		end.crashed_in = g_trace.file;
+		end.fixed_address = g_trace.game > kPs4GameBase * 2 && !g_trace.file.empty() && g_trace.file != "eboot.bin" &&
+			g_trace.address >= (uint64_t)kPs4GameBase && g_trace.address < (uint64_t)kPs4GameBase + 2 * kGameDataSize;
+	}
+
+	int remote_write(pid_t pid, const void* src, intptr_t dst, size_t len)
+	{
+		struct ptrace_io_desc io = {};
+		io.piod_op = PIOD_WRITE_D;
+		io.piod_offs = (void*)dst;
+		io.piod_addr = (void*)src;
+		io.piod_len = len;
+		return call_ptrace(PT_IO, pid, (caddr_t)&io, 0) == 0 && io.piod_len == len ? 0 : -1;
 	}
 
 	intptr_t remote_resolve_nid(pid_t pid, const char* nid)
@@ -2624,6 +2903,8 @@ namespace {
 		pid_t thread = -1;
 		bool armed = false;
 
+		g_trace.retry_at_ms = 0;
+		trace_stop("making room for the next plugin");
 		for (int attempt = 0; gadget && !armed && attempt < kAttachAttempts; attempt++) {
 			Session session;
 
@@ -2647,7 +2928,10 @@ namespace {
 					armed = place_stub(pid, thread, regs, region, context);
 			}
 
-			remote_detach(session);
+			if (armed && g_options.verbose && g_options.debug_log)
+				trace_start(session);
+			else
+				remote_detach(session);
 			if (region < 0)
 				return 0;
 		}
@@ -2696,7 +2980,7 @@ namespace {
 			long elapsed = now_ms() - started;
 			if (elapsed > (state == kStateArmed ? kArmWaitMs : kLoadWaitMs) || g_stop)
 				return true;
-			idle(25);
+			idle(is_tracing() ? 5 : 25);
 		}
 	}
 
@@ -2809,6 +3093,19 @@ namespace {
 		return nullptr;
 	}
 
+	void log_target(const Target& target)
+	{
+		logf("[%s] pid %d%s, game version %s", target.title.c_str(), target.pid, kLogGameFound,
+			target.version.empty() ? "unknown" : target.version.c_str());
+		for (const ResolvedPlugin& plugin : collect_plugins(target.title)) {
+			auto known = target.progress.find(plugin.path);
+			logf("[%s] switched on: %s, waits %g s, %s%s%s", target.title.c_str(), file_name(plugin.path.c_str()),
+				plugin.delay_ms / 1000.0, plugin.main_thread ? "main thread" : "new thread",
+				plugin.full_data ? ", full access to /data" : "",
+				known == target.progress.end() ? "" : format(", %s", known->second.note.c_str()).c_str());
+		}
+	}
+
 	void add_target(pid_t pid, const std::string& title)
 	{
 		Target target;
@@ -2819,8 +3116,7 @@ namespace {
 		g_targets.push_back(target);
 		g_deps.clear();
 
-		logf("[%s] pid %d found, game version %s", title.c_str(), pid,
-			target.version.empty() ? "unknown" : target.version.c_str());
+		log_target(target);
 	}
 
 	GameEnd describe_end(const Target& target)
@@ -3248,6 +3544,29 @@ namespace {
 				plugin.path.c_str(), plugin_enabled(plugin), plugin.delay_ms, plugin.main_thread, plugin.full_data);
 	}
 
+	void log_header()
+	{
+		time_t clock = time(nullptr);
+		char stamp[32] = {};
+
+		strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", gmtime(&clock));
+		logf("%s", kLogSeparator);
+		logf("ploader %s (sdk %s), firmware %s, pid %d, %s UTC", PLOADER_VERSION, PLOADER_SDK,
+			firmware_text().c_str(), (int)getpid(), stamp);
+	}
+
+	void log_clear()
+	{
+		if (!g_log)
+			return;
+		fclose(g_log);
+		g_log = fopen(kLogPath, "w");
+		log_header();
+		log_config();
+		for (const Target& target : g_targets)
+			log_target(target);
+	}
+
 	void web_start();
 	void web_stop();
 
@@ -3330,7 +3649,13 @@ namespace {
 			for (Target& target : g_targets)
 				busy = service_target(target) || busy;
 
-			idle(busy ? kBusyTickMs : g_targets.empty() ? kSearchTickMs : kPlayTickMs);
+			idle(is_tracing() ? kTraceTickMs : busy ? kBusyTickMs : g_targets.empty() ? kSearchTickMs : kPlayTickMs);
+		}
+
+		// The game is killed if its debugger ends without detaching.
+		for (int i = 0; is_tracing() && i < 5; i++) {
+			g_trace.retry_at_ms = 0;
+			trace_stop("ploader stops");
 		}
 
 		// Only for closed games: a plugin may still be using /data in a running one.
@@ -3361,13 +3686,7 @@ int main()
 	bool config_ok = config_load();
 	log_open();
 
-	time_t clock = time(nullptr);
-	char stamp[32] = {};
-	strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", gmtime(&clock));
-
-	logf("================================================================");
-	logf("ploader %s (sdk %s), firmware %s, pid %d, %s UTC", PLOADER_VERSION, PLOADER_SDK,
-		firmware_text().c_str(), (int)getpid(), stamp);
+	log_header();
 
 	if (!take_over()) {
 		notify("Could not start: another copy is running and does not stop");

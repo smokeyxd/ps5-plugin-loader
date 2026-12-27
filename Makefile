@@ -7,7 +7,7 @@ endif
 ELF     := ploader.elf
 SOURCES := main.cpp
 HEADERS := stub.hpp web.hpp $(wildcard web/*)
-VERSION := 2.3.0
+VERSION := 2.4.0
 
 # The SDK commit, only shown in the log: make SDK=dfcd88c
 SDK     ?= unknown

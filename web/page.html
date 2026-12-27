@@ -93,8 +93,10 @@ li.open { background: var(--raise); margin-block: 6px }
 .add button { padding: 0 18px; border-radius: 8px; background: var(--text); color: var(--page); font-weight: 600 }
 
 #extra { margin-top: 18px; padding-bottom: 0 }
-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 0 22px; margin-top: 14px }
-footer .plain { display: inline-flex; align-items: center; color: inherit }
+footer, .acts { display: flex; flex-wrap: wrap; align-items: center; gap: 0 22px }
+footer { margin-top: 14px }
+.acts { margin-top: -8px }
+a.plain { display: inline-flex; align-items: center; color: inherit }
 footer span { color: var(--dim) }
 .quiet { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
 
@@ -122,16 +124,20 @@ footer span { color: var(--dim) }
 	<div id="list"></div>
 	<div class="more" id="extra">
 		<div class="line">
-			<div>Verbose log<p>Also writes down what the PS5 reports, with the reason when the game crashes.</p></div>
+			<div>Verbose log<p>Also writes down what the PS5 reports, and why the game crashes.</p></div>
 			<div id="verbose"></div>
 		</div>
+		<div class="acts">
+			<button class="plain" id="copy">Copy last run</button>
+			<button class="plain" id="clear">Clear log</button>
+			<a class="plain" href="/log">Open log</a>
+		</div>
 		<div class="line">
-			<div>Let menus change the game's code<p>Most menus need this. Only switch it off if the PS5 itself crashes.</p></div>
+			<div>Let menus change the game's code<p>Most menus need this. If one crashes the game, switch this off and restart the PS5.</p></div>
 			<div id="unlock"></div>
 		</div>
 	</div>
 	<footer>
-		<a class="plain" href="/log">Log</a>
 		<button class="plain" id="stop">Stop ploader</button>
 		<span id="about"></span>
 	</footer>
@@ -165,6 +171,7 @@ async function send(path, args = {}) {
 	const problem = !reply ? 'The PS5 did not answer.' : reply.ok ? '' : await reply.text()
 	await refresh()
 	if (problem) $('warn').textContent = problem
+	return !problem
 }
 const set = (p, key, value) => send('/set', { i: p.i, name: p.name, key, value })
 const load = p => send('/load', { i: p.i, name: p.name })
@@ -341,18 +348,57 @@ async function refresh() {
 	draw()
 }
 
-$('stop').onclick = async event => {
-	const button = event.currentTarget
-	if (!button.dataset.sure) {
-		button.dataset.sure = 1
-		button.textContent = 'Tap again to stop'
-		return setTimeout(() => { delete button.dataset.sure; button.textContent = 'Stop ploader' }, 4000)
+const sure = (id, ask, run) => {
+	const button = $(id), name = button.textContent
+	const reset = () => { delete button.dataset.sure; button.textContent = name }
+	button.onclick = async () => {
+		clearTimeout(button.timer)
+		if (!button.dataset.sure) {
+			button.dataset.sure = 1
+			button.textContent = ask
+			button.timer = setTimeout(reset, 4000)
+			return
+		}
+		reset()
+		await run(button)
 	}
+}
+
+const answer = (button, text) => {
+	const name = button.dataset.name ||= button.textContent
+	button.textContent = $('live').textContent = text
+	clearTimeout(button.timer)
+	button.timer = setTimeout(() => button.textContent = name, 2500)
+}
+
+// Phones only allow copying right at the tap, so this request is synchronous.
+// navigator.clipboard only exists on https pages.
+$('copy').onclick = event => {
+	const button = event.currentTarget, ask = new XMLHttpRequest(), box = document.createElement('textarea')
+	try {
+		ask.open('GET', '/log?last', false)
+		ask.send()
+	} catch { return answer(button, 'No answer from the PS5') }
+
+	box.value = ask.responseText
+	box.readOnly = true
+	box.setAttribute('style', 'position:absolute;left:-9999px;font-size:16px;top:' + scrollY + 'px')
+	document.body.append(box)
+	box.select()
+	box.setSelectionRange(0, box.value.length)
+	const copied = document.execCommand('copy')
+	box.remove()
+	if (copied) answer(button, 'Copied')
+	else location.href = '/log?last'
+}
+
+sure('clear', 'Tap again to clear', async button => { if (await send('/clear')) answer(button, 'Cleared') })
+sure('stop', 'Tap again to stop', async () => {
 	await send('/stop')
 	stopped = true
 	document.querySelector('main').hidden = true
 	show({ light: 'lost', say: 'ploader has stopped', why: 'Send ploader.elf to the PS5 again to start it.' }, 'Not running')
-}
+})
 
 refresh()
 setInterval(() => document.hidden || refresh(), 2000)
