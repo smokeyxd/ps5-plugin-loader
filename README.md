@@ -1,110 +1,143 @@
-# ploader
+# Plugin Loader Enhanced
 
-A PRX/SPRX injector for PS5.
+Fork of [ploader by Entity6](https://github.com/entity6/ps5-plugin-loader), a PRX/SPRX
+injector for PS5, with 14.42 support and some fixes and extras I wanted.
 
-**Status:** works on **`CUSAxxxxx`** titles. **`PPSAxxxxx`** titles are not
-supported yet.
+**Status:** works on **`CUSAxxxxx`** titles. Tested on my PS5 on 14.42 with GTA V 1.57
+(`CUSA00411`) in single player: Zyrow works, Synapse 1.9 still crashes
+([why](#menus-that-crash-on-14xx)). **`PPSAxxxxx`** titles are not supported, use
+[nexHEN](https://github.com/ItsJokerZz/nexHEN) for those.
 
 ---
+
+## What's different
+
+- Runs on 14.40 and 14.42.
+- Keeps running and loads your plugins every time the game starts.
+- Settings page for your phone on port 9411.
+- Changes in `ploader.toml` count as soon as you save it, and new files in
+  `/data/plugins/` get added to it (switched off).
+- Lets PS4 games change their own code on 14.xx if your kstuff only allows that for
+  PS5 games. Mod menus need this.
+- Unmounts `/data` when the game closes.
+- The log says why a plugin didn't load, and with the verbose log on also why the game
+  crashed.
 
 ## Usage
 
 1. Put your plugins in `/data/plugins/`.
-2. Edit `/data/plugins/ploader.toml`.
-3. Send `ploader.elf` and boot the game, plugins inject automatically.
-4. Re-send the payload every time you restart the game.
+2. Send `ploader.elf` to port 9021. The notification shows the address of the settings
+   page, like `http://192.168.1.20:9411`.
+3. Open it on your phone and switch your plugin on, or edit
+   `/data/plugins/ploader.toml`.
+4. Start the game.
+
+Sending `ploader.elf` again replaces the one that is running.
+
+> The settings page has no password, anyone on your network can open it. `web = false`
+> turns it off.
 
 ## Configuration (`ploader.toml`)
 
 ```toml
 [loader]
-timeout_s = 60
-expose_data = true
+title = "CUSA00411"
+delay_s = 50
 
 [[plugin]]
-title = "CUSA01234"
-path = "myplugin.sprx"
-delay_ms = 1000
+path = "mymenu.prx"
 inject = true
-main_thread = false
 
 [[plugin]]
-title = "CUSA56789"
-path = "myplugin2.sprx"
-delay_ms = 1000
-inject = true
-main_thread = true
+path = "othermenu.sprx"
+inject = false
 ```
 
 ### `[loader]` options
 
-| Option        | Default | Description                                        |
-| ------------- | ------- | -------------------------------------------------- |
-| `timeout_s`   | `60`   | Seconds to wait for a title (1–3600).               |
-| `delay_ms`    | `1000`  | Default plugin delay in ms (0–60000).              |
-| `debug_log`   | `false`  | Write `/data/plugins/ploader.log`.                |
-| `console_log` | `false` | Print log lines to the terminal.                   |
-| `expose_data` | `false` | Bind-mount `/data` into the game's sandbox.        |
-
-> Keep `expose_data = true` for plugins that read files, without it they fall
-> back to a default/disabled state.
+| Option | Default | Description |
+| --- | --- | --- |
+| `title` | (none) | Title ID for plugins that don't have their own. |
+| `expose_data` | `true` | Mount `/data` into the game's sandbox. |
+| `timeout_s` | `0` | Stop after this many seconds without a game, `0` = never. |
+| `scan_existing` | `true` | Also load into a game that is already running. |
+| `add_new` | `true` | Add new files in `/data/plugins/` to the config, switched off. |
+| `web`, `web_port` | `true`, `9411` | The settings page. |
+| `debug_log` | `true` | Write `/data/plugins/ploader.log`. |
+| `verbose` | `false` | Also log what the PS5 reports, and trace crashes for two minutes after the load. |
+| `unlock_code` | `true` | On 14.00 and up, let PS4 games change their code if kstuff doesn't. Restart the PS5 after turning it off. |
+| `console_log` | `false` | Print log lines to the terminal. |
 
 ### `[[plugin]]` options
 
-| Option        | Default | Description                                                        |
-| ------------- | ------- | ------------------------------------------------------------------ |
-| `title`       | (none)  | Title ID (`CUSAxxxxx`) or `*` for all titles.                      |
-| `path`        | (none)  | `.prx`/`.sprx` path (relative names go to `/data/plugins/`).       |
-| `delay_ms`    | loader  | Delay before injection (0–60000).                                  |
-| `inject`      | `true`  | `false` skips the plugin.                                          |
-| `main_thread` | `false` | Load on the game's main thread.                                    |
+| Option | Default | Description |
+| --- | --- | --- |
+| `path` | (none) | `.prx`/`.sprx` path (relative names go to `/data/plugins/`). |
+| `title` | loader | Title ID (`CUSAxxxxx`) or `*` for all titles. |
+| `inject` | `true` | `false` skips the plugin. |
+| `delay_s` or `delay_ms` | 1 second | Delay after the game starts, up to an hour. |
+| `main_thread` | `true` | Load on the game's main thread, `false` uses a new one. |
+| `plugin_load` | `true` | Call the plugin's `plugin_load`. |
+| `full_data_access` | `false` | Let the game read and write all of `/data`, not only the folders the plugin mentions. |
+| `keep_privileges` | `false` | Keep the game's raised capabilities after the load. |
+
+All of these except `path` also work under `[loader]`, for every plugin at once. Configs
+from 1.0 to 2.0 still work, `ploader.ini` too.
 
 ---
 
 ## Troubleshooting
 
 | Problem | Fix |
-| ------- | --- |
-| Plugin not loading | Check the `path` and the exact `title` ID. |
-| Can't use `/data` / plugin falls back to defaults | Set `expose_data = true`; the log should show `bind: /data mounted at /mnt/sandbox/<TITLE>_xxx/data`. |
-| Plugin needs UI or login flow | Set `main_thread = true`; the log shows `main: hijacking rip=...`. Note the load is synchronous, the game freezes until the plugin's init returns. |
-| Injection too early | Increase `delay_ms`. |
-| "Can't start: already running?" | Another instance is running. If not, delete `/data/plugins/ploader.lock`, it can be left over from a crash. |
+| --- | --- |
+| No notification after sending it | Your firmware is newer than the SDK it was built with, [build it again](#building). |
+| Game freezes or closes | Try a longer delay, then `main_thread = false`. If it still does, turn on the verbose log, start the game again and use **Copy last run** on the settings page. |
+| Loads but nothing happens | Check that the menu's folder is in `/data` and that the menu is made for your game version. Then try a longer delay, then `full_data_access`. |
+| "The game cannot see the file" | Leave `expose_data` on and check the file name. |
+| "Not a plugin this game can use" | The file is for another console or isn't signed. |
+| "... did not follow" | The plugin is only a starter that loads the real menu from `/data`, and that file didn't get loaded. |
+
+## Menus that crash on 14.xx
+
+A lot of menus expect the game at `0x400000`, because that's where a PS4 always puts it.
+The PS5 puts it somewhere else at every start. kstuff turns that off up to 13.60, but not
+on 14.xx (as of kstuff-ng 1.06), so those menus crash there no matter how long the delay
+is. Synapse 1.9 is one of them. With the verbose log on, ploader tells you if that's the
+reason.
 
 ---
 
 ## Technical details
 
-The injection sequence:
-
-1. **Detect** the running title and wait for the game image to be ready
-   (`eboot.bin` + main module mapped).
-2. **Expose `/data`:** mount `/data` into the exact sandbox instance of that
-   game (`/proc/<pid>/root`, e.g. `/mnt/sandbox/CUSA01234_022/data`) as a
-   `nullfs` mirror. The game's `rootdir`/`jaildir` are never changed, so saves
-   stay intact.
-3. **Inject** on `ready + delay_ms`:
-   - `main_thread = true`: the process is stopped (`PT_ATTACH`) and the main
-     thread's `rip`/`rdi` are redirected to a stub that calls
-     `sceKernelLoadStartModule`. The load is synchronous, no private stack,
-     no xstate.
-   - `main_thread = false`: a remote loader thread arms `pthread_create` and
-     the game keeps running while the plugin starts (asynchronous and more stable).
+1. **Detect** the running title and wait until the game is up, then for the delay.
+2. **Expose `/data`:** mount it into the game's sandbox with `nullfs`.
+3. **Inject:** pause the game, point the main thread at a small stub and let go. The stub
+   saves every register, calls `sceKernelLoadStartModule` and `plugin_load`, and goes back
+   to where the game was. With `main_thread = false` it starts a new thread for that.
+4. Read the result and give the game its normal privileges back.
 
 Files created at runtime:
 
 ```text
+/data/plugins/ploader.toml  (config, if there is none yet)
 /data/plugins/ploader.log   (debug log)
 /data/plugins/ploader.lock  (single-instance lock)
 ```
 
-**Build:** `make`, requires the [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk).
+### Building
+
+`make`, requires the [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk).
+
+Without a PC: fork this on GitHub, open the Actions tab, pick "build" and "Run workflow".
+It uses the newest commit of the SDK, `ploader.elf` is at the bottom of the finished run.
 
 ---
 
 ## References
 
+* [ploader](https://github.com/entity6/ps5-plugin-loader) by Entity6, the original
 * [etaHEN](https://github.com/LightningMods/etaHEN)
 * [elfldr](https://github.com/ps5-payload-dev/elfldr)
+* [Barlow](https://github.com/jpt/barlow), the font of the settings page (`web/OFL.txt`)
 
 Use at your own risk. For educational and homebrew purposes only.
