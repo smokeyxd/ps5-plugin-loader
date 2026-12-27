@@ -381,6 +381,12 @@ namespace {
 
 	// Cyprus is only a starter: it logs in, downloads the menu, waits half a second and
 	// loads it. The addresses get corrected during that wait, the login isn't touched.
+	struct FilePatch {
+		uint32_t at;
+		size_t size;
+		const uint8_t* bytes;
+	};
+
 	struct KnownDownload {
 		const char* name;
 		const char* path;
@@ -391,6 +397,10 @@ namespace {
 		uint32_t table; // pairs of a hash and a function
 		size_t table_count;
 		AddressPlace ends[2]; // where its search through the game stops
+		const FilePatch* patches;
+		size_t patch_count;
+		uint32_t hook; // the function of the game that the menu runs from
+		const char* keys;
 	};
 
 	const uint32_t kCyprus[] = {
@@ -685,8 +695,27 @@ namespace {
 		0x1a2a68, 0x1a2a70, 0x1a2a78, 0x1a2a80, 0x1a2a88, 0x1a2a90, 0x1a2a98, 0x1a2aa0, 0x1a2aa8, 0x1a2ab0, 0x1a3558,
 	};
 
+	// Cyprus asks for memory that can be written and executed in one go. A PS4 with a HEN
+	// allows that. If the PS5 refuses it, the hooks fail without a message and the menu
+	// never shows up. This asks in two steps, like Synapse. Nothing used the old function.
+	const uint8_t kCyprusMemory[] = {
+		0x55, 0x48, 0x89, 0xe5, 0x53, 0x41, 0x54, 0x48, 0x89, 0xf3, 0x4c, 0x8b, 0x65, 0x10, 0xba, 0x03,
+		0x00, 0x00, 0x00, 0x41, 0x54, 0x41, 0x54, 0xe8, 0xd4, 0x4c, 0xfe, 0xff, 0x59, 0x59, 0x85, 0xc0,
+		0x75, 0x11, 0x49, 0x8b, 0x3c, 0x24, 0x48, 0x89, 0xde, 0xba, 0x07, 0x00, 0x00, 0x00, 0xe8, 0x6d,
+		0x4b, 0xfe, 0xff, 0x41, 0x5c, 0x5b, 0x5d, 0xc3
+	};
+	const uint8_t kCyprusCall1[] = { 0xe8, 0xda, 0x02, 0x00, 0x00 };
+	const uint8_t kCyprusCall2[] = { 0xe8, 0x23, 0xe2, 0xff, 0xff };
+
+	const FilePatch kCyprusPatches[] = {
+		{ 0x1cc30, sizeof(kCyprusMemory), kCyprusMemory },
+		{ 0x1c951, sizeof(kCyprusCall1), kCyprusCall1 },
+		{ 0x1ea08, sizeof(kCyprusCall2), kCyprusCall2 },
+	};
+
 	const KnownDownload kKnownDownloads[] = {
 		{ "Cyprus", "/data/Cyprus/CyprusMenu.prx", 1809119, 0x60c07147c93c4d2e, kCyprus, sizeof(kCyprus) / sizeof(kCyprus[0]),
-			0x15f4b8, 4261, { { 0x83ec, 0x43fffff }, { 0x8442, 0x4400000 } } },
+			0x15f4b8, 4261, { { 0x83ec, 0x43fffff }, { 0x8442, 0x4400000 } },
+			kCyprusPatches, sizeof(kCyprusPatches) / sizeof(kCyprusPatches[0]), 0x22221e0, "R1 + D-Pad Left" },
 	};
 }

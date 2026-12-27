@@ -112,7 +112,7 @@ one gets loaded without it:
 | Menu | What ploader does |
 | --- | --- |
 | Synapse 1.9 (`synapse.sprx`, 881200 bytes) | Loads a copy from `/data/plugins/.ploader` with the addresses corrected for this start. Your own file stays as it is. |
-| Cyprus (`CyprusMenu.prx`, 1809119 bytes) | Corrects the addresses in the file that Cyprus downloads at every start, right before it gets loaded. You still need your own key, the login isn't touched. |
+| Cyprus (`CyprusMenu.prx`, 1809119 bytes) | Corrects the addresses in the file that Cyprus downloads at every start, right before it gets loaded, and makes it ask for memory in a way the PS5 allows. You still need your own key, the login isn't touched. A notification tells you when it's ready: open it with R1 + D-Pad Left. |
 
 ---
 

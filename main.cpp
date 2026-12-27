@@ -139,6 +139,7 @@ namespace {
 	constexpr long kPartWaitMs = 60000;
 	constexpr long kSettledMs = 250;
 	constexpr long kDownloadWaitMs = 300000;
+	constexpr long kHookWaitMs = 90000;
 	constexpr long kShortWaitMs = 30000;
 	constexpr long kSoonMs = 60000;
 	constexpr size_t kMaxConsoleLog = 128 * 1024;
@@ -259,6 +260,10 @@ namespace {
 		off_t download_size = -1;
 		long download_changed_ms = 0;
 		bool download_corrected = false;
+		const KnownDownload* hooking = nullptr;
+		std::string hook_code;
+		long hook_since_ms = 0;
+		long hook_next_ms = 0;
 		std::string absent;
 		std::vector<std::string> parts;
 		std::string part_missing;
@@ -2172,6 +2177,8 @@ namespace {
 				return false;
 			memcpy(&data[end.at], &value, sizeof(value));
 		}
+		for (size_t i = 0; i < known.patch_count; i++)
+			memcpy(&data[known.patches[i].at], known.patches[i].bytes, known.patches[i].size);
 		return true;
 	}
 
@@ -2232,6 +2239,10 @@ namespace {
 				close(fd);
 			progress.download = nullptr;
 			progress.download_corrected = written;
+			if (written && known->hook) {
+				progress.hooking = known;
+				progress.hook_since_ms = now_ms();
+			}
 			if (written)
 				logf("[%s] %s is there: moved %zu addresses in it by %#x in %ld ms", target.title.c_str(), known->path,
 					known->count + known->table_count, moved, now_ms() - started);
@@ -4017,6 +4028,38 @@ namespace {
 		}
 	}
 
+	// "Loaded" doesn't mean that the menu runs: that only starts with its first hook, and
+	// when that one fails there's no message about it.
+	void follow_hook(const Target& target, Progress& progress)
+	{
+		if (!progress.hooking || now_ms() < progress.hook_next_ms)
+			return;
+		progress.hook_next_ms = now_ms() + kPartCheckMs;
+
+		const KnownDownload& known = *progress.hooking;
+		intptr_t at = kernel_dynlib_mapbase_addr(target.pid, 0) - kPs4GameBase + known.hook;
+		std::string code(8, '\0');
+
+		if (remote_read_running(target.pid, at, &code[0], code.size()) != 0)
+			return;
+		if (progress.hook_code.empty())
+			progress.hook_code = code;
+
+		long elapsed = now_ms() - progress.hook_since_ms;
+		if (code != progress.hook_code) {
+			logf("[%s] %s has hooked into the game after %ld ms, open it with %s", target.title.c_str(), known.name,
+				elapsed, known.keys);
+			notify("%s is ready. Open it with %s", known.name, known.keys);
+			progress.hooking = nullptr;
+		}
+		else if (elapsed >= kHookWaitMs) {
+			logf("[%s] %s is loaded, but it hasn't hooked into the game in %ld s", target.title.c_str(), known.name,
+				kHookWaitMs / 1000);
+			notify("%s is loaded, but it didn't get into the game", known.name);
+			progress.hooking = nullptr;
+		}
+	}
+
 	// A plugin can't be taken out of a running game, so a different one waits for the
 	// next start instead of going in on top.
 	bool has_leftovers(const Target& target, const std::vector<ResolvedPlugin>& plugins)
@@ -4064,6 +4107,7 @@ namespace {
 				continue;
 			busy = follow_download(target, entry.second) || busy;
 			follow_parts(target, entry.first, entry.second);
+			follow_hook(target, entry.second);
 		}
 
 		for (const ResolvedPlugin& plugin : plugins) {
