@@ -3206,10 +3206,14 @@ namespace {
 		live.r_r9 = arg6;
 
 		const uint64_t entry_rsp = live.r_rsp;
+		const uint64_t back = (uint64_t)gadget;
 		int signal = 0;
 		long result = -1;
 
-		if (call_ptrace(PT_SETREGS, session.reporter, (caddr_t)&live, 0) != 0)
+		// The getpid function returns after the system call. If the stack has garbage
+		// there, the game crashes on that return once in a while.
+		if (remote_write(session.pid, &back, (intptr_t)entry_rsp, sizeof(back)) != 0 ||
+			call_ptrace(PT_SETREGS, session.reporter, (caddr_t)&live, 0) != 0)
 			return -1;
 
 		for (int stop = 0; stop < 4096; stop++) {
