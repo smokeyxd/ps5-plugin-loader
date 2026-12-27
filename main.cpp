@@ -260,6 +260,7 @@ namespace {
 		off_t download_size = -1;
 		long download_changed_ms = 0;
 		bool download_corrected = false;
+		std::string download_problem;
 		const KnownDownload* hooking = nullptr;
 		std::string hook_code;
 		long hook_since_ms = 0;
@@ -317,6 +318,7 @@ namespace {
 		bool wait_may_help = true;
 		bool fixed_address = false;
 		bool corrected = false;
+		std::string uncorrected;
 	};
 
 	GameEnd g_last_end;
@@ -2204,6 +2206,23 @@ namespace {
 			file_name(plugin.path.c_str()), known->path);
 	}
 
+	// Cyprus saves its download with write access for the game only, and on the PS5 not
+	// even root gets past that.
+	int open_download(const Target& target, const std::string& path, const struct stat& st)
+	{
+		int fd = open(path.c_str(), O_WRONLY);
+		if (fd >= 0)
+			return fd;
+
+		logf("[%s] %s belongs to user %d with rights %o, opening it up", target.title.c_str(), path.c_str(),
+			(int)st.st_uid, (unsigned)(st.st_mode & 07777));
+		if (chmod(path.c_str(), 0777) == 0)
+			fd = open(path.c_str(), O_WRONLY);
+		if (fd < 0 && kernel_set_ucred_uid(getpid(), st.st_uid) == 0)
+			fd = open(path.c_str(), O_WRONLY);
+		return fd;
+	}
+
 	// Returns true while it has to be called often: the download gets loaded half a second
 	// after it was written.
 	bool follow_download(const Target& target, Progress& progress)
@@ -2232,8 +2251,9 @@ namespace {
 
 		if ((size_t)st.st_size == known->size && read_whole_file(path, data) && correct_download(data, *known, moved)) {
 			Elevated elevated;
-			int fd = open(path.c_str(), O_WRONLY);
+			int fd = open_download(target, path, st);
 			bool written = fd >= 0 && pwrite(fd, data.data(), data.size(), 0) == (ssize_t)data.size();
+			int error = errno;
 
 			if (fd >= 0)
 				close(fd);
@@ -2246,8 +2266,11 @@ namespace {
 			if (written)
 				logf("[%s] %s is there: moved %zu addresses in it by %#x in %ld ms", target.title.c_str(), known->path,
 					known->count + known->table_count, moved, now_ms() - started);
-			else
-				logf("[%s] cannot write %s: %s", target.title.c_str(), path.c_str(), strerror(errno));
+			else {
+				progress.download_problem = format("ploader couldn't correct %s: %s", file_name(known->path), strerror(error));
+				logf("[%s] cannot write %s: %s", target.title.c_str(), path.c_str(), strerror(error));
+				notify("%s", progress.download_problem.c_str());
+			}
 			return false;
 		}
 
@@ -2255,7 +2278,8 @@ namespace {
 			progress.download_changed_ms = 0;
 			logf("[%s] ploader doesn't know this version of %s (%ld bytes), its addresses stay as they are",
 				target.title.c_str(), known->path, (long)st.st_size);
-			notify("ploader can't correct this version of %s yet", file_name(known->path));
+			progress.download_problem = format("ploader can't correct this version of %s yet", file_name(known->path));
+			notify("%s", progress.download_problem.c_str());
 		}
 		return true;
 	}
@@ -2644,6 +2668,9 @@ namespace {
 	{
 		if (end.plugin.empty())
 			return end.crash.empty() ? std::string() : "The game crashed: " + end.crash + ".";
+		if (!end.uncorrected.empty())
+			return format("The game closed %ld s after %s went in: %s.", end.after_s, end.plugin.c_str(),
+				end.uncorrected.c_str());
 		if (end.fixed_address && end.corrected)
 			return format("The game crashed %ld s after %s went in. ploader missed one of the addresses in it, the log says "
 				"which.", end.after_s, end.plugin.c_str());
@@ -3781,6 +3808,7 @@ namespace {
 			if (went_in && entry.second.finished_ms >= at) {
 				end.plugin = file_name(entry.first.c_str());
 				end.corrected = !entry.second.copy.empty() || entry.second.download_corrected;
+				end.uncorrected = entry.second.download_problem;
 				at = entry.second.finished_ms;
 			}
 		}
