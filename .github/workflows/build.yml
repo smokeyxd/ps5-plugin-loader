@@ -1,47 +1,35 @@
-name: Build PS5 payload
+name: build
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
-
-permissions:
-  contents: read
+  push:
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      PS5_PAYLOAD_SDK: /tmp/ps5-payload-sdk
     steps:
-      - name: Check out payload
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Check out pinned PS5 Payload SDK
-        uses: actions/checkout@v4
-        with:
-          repository: ps5-payload-dev/sdk
-          ref: dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0
-          path: sdk
-
-      - name: Install build dependencies
+      - name: Install the compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y bash clang-18 lld-18 llvm-18-dev llvm-18-tools wget cmake meson pkg-config python3-pyelftools
+          sudo apt-get install -y clang-18 lld-18 llvm-18
 
-      - name: Build and install pinned SDK
+      # A payload only starts on firmwares its SDK knows, so this uses the newest commit.
+      # It goes on top of the release, because that one has the C++ library already built.
+      - name: Get the SDK
         run: |
-          make -C sdk DESTDIR="$PS5_PAYLOAD_SDK" install
-          PS5_PAYLOAD_SDK="$PS5_PAYLOAD_SDK" sdk/libcxx.sh
+          curl -fsSL -o /tmp/sdk.zip https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
+          sudo unzip -q /tmp/sdk.zip -d /opt
+          git clone --depth 1 https://github.com/ps5-payload-dev/sdk.git /tmp/sdk
+          sudo make -C /tmp/sdk DESTDIR=/opt/ps5-payload-sdk LLVM_CONFIG=llvm-config-18 install
 
-      - name: Build ploader.elf
-        run: make
+      - name: Build
+        run: make PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk SDK=$(git -C /tmp/sdk rev-parse --short HEAD)
 
-      - name: Upload payload
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: ploader-elf
-          path: ploader.elf
-          if-no-files-found: error
-          retention-days: 30
+          name: ploader
+          path: |
+            ploader.elf
+            ploader.toml
