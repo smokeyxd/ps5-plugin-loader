@@ -1,17 +1,14 @@
+# Changes count as soon as this file is saved.
+# The settings page does the same: its address is in the notification at the start.
+
 [loader]
-timeout_s = 60
-expose_data = true
+title = "CUSA01234"     # the game, for every plugin that does not name one
+delay_s = 10            # seconds to wait after the game starts
 
 [[plugin]]
-title = "CUSA01234"
 path = "myplugin.sprx"
-delay_ms = 1000
 inject = true
-main_thread = false
 
 [[plugin]]
-title = "CUSA56789"
-path = "myplugin2.sprx"
-delay_ms = 1000
-inject = true
-main_thread = true
+path = "myplugin2.prx"
+inject = false

@@ -1,8 +1,7 @@
 #include <ps5/kernel.h>
 
-#include <dlfcn.h>
-#include <elf.h>
 #include <dirent.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -14,14 +13,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/proc.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/user.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -31,57 +33,116 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <set>
 #include <string>
-#include <unordered_set>
 #include <vector>
+
+#include "stub.hpp"
+
+#ifndef PLOADER_VERSION
+#define PLOADER_VERSION "unknown"
+#endif
+#ifndef PLOADER_SDK
+#define PLOADER_SDK "unknown"
+#endif
 
 extern "C" {
 	int  sceKernelGetProcessName(pid_t pid, char* name);
 	int  sceKernelGetAppInfo(pid_t pid, void* info);
 	int  sceKernelSendNotificationRequest(int, const void*, size_t, int);
 	int  kernel_proc_getpaddr(pid_t pid, intptr_t addr, intptr_t* paddr, size_t* len);
+	int  kernel_dynlib_find_handle(pid_t pid, intptr_t addr, uint32_t* handle);
+	intptr_t kernel_get_vmem_entry(pid_t pid, intptr_t addr);
 	extern intptr_t KERNEL_ADDRESS_DMAP_BASE;
 }
 
+#ifndef PLOADER_ROOT
+#define PLOADER_ROOT ""
+#endif
+#ifndef PLOADER_MAX_PROTECTION
+#define PLOADER_MAX_PROTECTION 0x66
+#endif
+
 namespace {
 
-	constexpr const char* kConfigPath = "/data/plugins/ploader.toml";
-	constexpr const char* kLogPath = "/data/plugins/ploader.log";
-	constexpr const char* kLockPath = "/data/plugins/ploader.lock";
-	constexpr const char* kPluginDir = "/data/plugins/";
+	constexpr const char* kPluginDir = PLOADER_ROOT "/data/plugins/";
+	constexpr const char* kConfigPath = PLOADER_ROOT "/data/plugins/ploader.toml";
+	constexpr const char* kOldConfigPath = PLOADER_ROOT "/data/plugins/ploader.ini";
+	constexpr const char* kLogPath = PLOADER_ROOT "/data/plugins/ploader.log";
+	constexpr const char* kLockPath = PLOADER_ROOT "/data/plugins/ploader.lock";
+	constexpr const char* kSandboxDir = PLOADER_ROOT "/mnt/sandbox/";
+	constexpr const char* kGameInfoDirs[] = {
+		PLOADER_ROOT "/system_data/priv/appmeta/", PLOADER_ROOT "/system_data/priv/appmeta/external/",
+	};
+	constexpr const char* kConsoleLogPath = "/dev/klog";
+	constexpr const char* kDataDirs[] = { PLOADER_ROOT "/data", PLOADER_ROOT "/user/data" };
 
 	constexpr uint64_t kAuthidDebugger = 0x4800000000010003ULL;
 	constexpr uint64_t kAuthidSystem = 0x4801000000000013ULL;
+
+	// Kernel offsets, the same on 12.00 and newer.
+	constexpr intptr_t kProcCalls = 0xa08;
+	constexpr intptr_t kCallSize = 0x30;
+	constexpr intptr_t kEntryNext = 0x08;
+	constexpr intptr_t kEntryStart = 0x20;
+	constexpr intptr_t kEntryEnd = 0x28;
+	constexpr intptr_t kEntryMaxProtection = PLOADER_MAX_PROTECTION;
+	constexpr intptr_t kProcThreads = 0x10;
+	constexpr intptr_t kThreadNext = 0x10;
+	constexpr uint32_t kFirmware14 = 0x14000000;
+
+	constexpr intptr_t kPs4GameBase = 0x400000;
+	constexpr uint64_t kGameDataSize = 64 * 1024 * 1024;
 
 	constexpr const char* kNidLoadStartModule = "wzvqT4UqKX8";
 	constexpr const char* kNidPthreadCreate = "OxhIB8LB-PQ";
 	constexpr const char* kNidGetpid = "HoLVWNanBBc";
 
-	constexpr long kScanIntervalMs = 50;
+	constexpr long kBusyTickMs = 50;
+	constexpr long kSearchTickMs = 250;
+	constexpr long kPlayTickMs = 500;
+	constexpr long kPlayScanMs = 2000;
+	constexpr long kConfigCheckMs = 1000;
 	constexpr long kRetryMs = 50;
-	constexpr long kSlowRetryMs = 1000;
-	constexpr long kBindRetryMs = 2500;
-	constexpr int  kBindPasses = 3;
-	constexpr long kImageWaitMs = 5000;
-	constexpr long kLoadWaitMs = 30000;
-	constexpr long kMainLoadWaitMs = 120000;
-	constexpr long kMainRetryMs = 250;
+	constexpr long kDepRetryMs = 250;
+	constexpr long kLoadRetryMs = 1000;
+	constexpr long kBindRetryMs = 1000;
+	constexpr int  kBindPasses = 5;
+	constexpr long kImageWaitMs = 60000;
+	constexpr long kArmWaitMs = 20000;
+	constexpr long kLoadWaitMs = 120000;
 	constexpr long kDepWaitMs = 15000;
-	constexpr int  kMaxRefusals = 200;
+	constexpr int  kNotReadyLimit = 60;
+	constexpr int  kLoadAttempts = 5;
+	constexpr int  kAttachAttempts = 40;
+	constexpr int  kQuietAttempts = 15;
+	constexpr long kStopWaitMs = 30000;
+	constexpr long kMaxLogSize = 512 * 1024;
+	constexpr long kWatchReportsMs[] = { 5000, 30000, 90000 };
+	constexpr long kWatchAfterMs = 2000;
+	constexpr long kPartCheckMs = 500;
+	constexpr long kPartWaitMs = 60000;
+	constexpr long kShortWaitMs = 30000;
+	constexpr long kSoonMs = 60000;
+	constexpr size_t kMaxConsoleLog = 128 * 1024;
+	constexpr int  kCrashReportLines = 400;
+	constexpr int  kMaxDataDepth = 12;
+	constexpr int  kMaxDataEntries = 200000;
 
-	constexpr intptr_t kRegionBlock = 0x4000;
-	constexpr intptr_t kRegionSize = 0x10000;
-	constexpr intptr_t kRegionStub = 0x0100;
-	constexpr intptr_t kRegionContext = 0x4000;
-	constexpr intptr_t kRegionThread = 0x4800;
-	constexpr intptr_t kRegionStackTop = kRegionSize;
-	constexpr intptr_t kModulePathOffset = 0x0100;
+	constexpr uint64_t kThreadStackSize = 1024 * 1024;
 
-	constexpr int64_t kPending = INT64_MIN;
+	// dynlib_dlsym to dynlib_get_info_ex
+	constexpr int kFirstModuleSyscall = 591;
+	constexpr int kLastModuleSyscall = 608;
 
-	constexpr int kMaxPluginsPerTitle = 16;
-	constexpr int kMaxTrackedTargets = 256;
-	constexpr int kMaxSeenPids = 1024;
+	constexpr uint32_t kErrorBadFormat = 0x80020008;
+	constexpr uint32_t kErrorNotReady = 0x80020016;
+
+	constexpr size_t kMaxPluginsPerTitle = 32;
+	constexpr int kMaxDelayMs = 3600000;
+
+	// A game that gets paused earlier than this never finishes starting.
+	constexpr int kMinDelayMs = 1000;
 
 	struct AppInfo {
 		uint32_t app_id;
@@ -91,22 +152,6 @@ namespace {
 		char     reserved[0x100];
 	};
 	static_assert(offsetof(AppInfo, title_id) == 16, "unexpected app info layout");
-
-	struct LoadContext {
-		uint64_t load_start_module;
-		uint64_t module_path;
-		int64_t  result;
-		int64_t  call_result;
-	};
-	static_assert(sizeof(LoadContext) == 32, "unexpected load context layout");
-
-	struct RemoteCall {
-		intptr_t stub;
-		intptr_t stack_top;
-		intptr_t function;
-		intptr_t result_slot;
-		uint64_t args[4];
-	};
 
 	struct Credentials {
 		intptr_t ucred = 0;
@@ -123,62 +168,135 @@ namespace {
 		intptr_t jaildir = 0;
 	};
 
-	enum class LoadResult { Failed, Confirmed, Started, Again };
+	enum class LoadResult {
+		Loaded,
+		Started,
+		Again,
+		Refused,
+		Failed,
+	};
 
-	enum PluginState { kStatePending = 0, kLoaded = 1, kFailed = 2 };
+	enum PluginState { kPending = 0, kLoaded = 1, kStarted = 2, kFailed = 3 };
 
 	struct PluginConfig {
 		std::string title;
 		std::string path;
 		int inject = -1;
 		int delay_ms = -1;
-		int main_thread = 0;
+		int main_thread = -1;
+		int call_entry = -1;
+		int keep_privileges = -1;
+		int full_data = -1;
+		int header_line = -1;
+		int last_line = -1;
+		std::map<std::string, int> key_lines;
 	};
 
 	struct Options {
-		int timeout_s = 60;
+		std::string title;
+		int timeout_s = 0;
 		int delay_ms = 1000;
-		int debug_log = 0;
+		int inject = 1;
+		int main_thread = 1;
+		int call_entry = 1;
+		int keep_privileges = 0;
+		int full_data = 0;
+		int scan_existing = 1;
+		int add_new = 1;
+		int debug_log = 1;
+		int verbose = 0;
+		int unlock_code = 1;
 		int console_log = 0;
-		int expose_data = 0;
+		int expose_data = 1;
+		int web = 1;
+		int web_port = 9411;
 	};
 
 	struct ResolvedPlugin {
 		std::string path;
 		int delay_ms = 0;
-		bool main_thread = false;
+		bool main_thread = true;
+		bool call_entry = true;
+		bool keep_privileges = false;
+		bool full_data = false;
+	};
+
+	struct Progress {
+		PluginState state = kPending;
+		int  attempts = 0;
+		int  not_ready = 0;
+		long next_at_ms = 0;
+		long dep_since_ms = 0;
+		bool dep_gave_up = false;
+		bool right_away = false;
+		bool data_opened = false;
+		bool took_game_down = false;
+		std::string absent;
+		std::vector<std::string> parts;
+		std::string part_missing;
+		std::vector<std::string> missing;
+		std::string note;
+		long finished_ms = 0;
 	};
 
 	struct Target {
 		pid_t pid = -1;
 		std::string title;
+		std::string version;
 		long detected_ms = 0;
 		long ready_ms = -1;
-		long next_at_ms = 0;
-		int  observed = -1;
-		int  load_up = -1;
-		int  pthread_up = -1;
-		int  refusals = 0;
-		long dep_since_ms = 0;
-		bool dep_gave_up = false;
-		bool data_mounted = false;
-		bool data_repaired = false;
-		bool mount_fail_notified = false;
-		long mount_retry_at_ms = 0;
+		bool data_ready = false;
+		std::string data_mount;
+		bool code_checked = false;
 		int  bind_passes = 0;
-		std::vector<std::string> data_mounts;
-		std::vector<std::string> dep_missing;
-		std::vector<int> state;
+		long mount_retry_at_ms = 0;
+		std::map<std::string, Progress> progress;
 	};
 
-	FILE* g_log = nullptr;
+	struct PluginDeps {
+		std::string              reason;
+		std::vector<std::string> declared;
+	};
+
+	struct LoadReport {
+		LoadResult result = LoadResult::Failed;
+		int64_t handle = 0;
+		bool entry_called = false;
+		int64_t entry_result = 0;
+		uint32_t error = 0;
+		std::string note;
+	};
+
+	FILE*       g_log = nullptr;
 	long        g_log_start_ms = 0;
 	Options     g_options;
 	std::vector<PluginConfig> g_plugins;
+	PluginConfig g_loader_table;
+	std::vector<std::string> g_lines;
 	std::string g_warning;
-	std::vector<Target> g_targets;
 
-	long g_next_heartbeat_ms = 0;
+	struct GameEnd {
+		std::string plugin;
+		std::string crash;
+		std::string crashed_in;
+		long after_s = 0;
+		bool early = false;
+		bool fixed_address = false;
+	};
+
+	GameEnd g_last_end;
+	time_t      g_config_mtime = 0;
+	off_t       g_config_size = -1;
+	time_t      g_folder_mtime = 0;
+	std::vector<Target> g_targets;
+	std::set<pid_t> g_ignored;
+	std::map<std::string, PluginDeps> g_deps;
+
+	int g_lock = -1;
+	volatile sig_atomic_t g_stop = 0;
+
+	bool web_wait(long ms);
+	std::string web_address();
 
 	long now_ms()
 	{
@@ -195,6 +313,7 @@ namespace {
 		return buffer;
 	}
 
+	__attribute__((format(printf, 1, 2)))
 	std::string format(const char* fmt, ...)
 	{
 		va_list args;
@@ -205,6 +324,7 @@ namespace {
 		return out;
 	}
 
+	__attribute__((format(printf, 1, 2)))
 	void logf(const char* fmt, ...)
 	{
 		va_list args;
@@ -213,10 +333,8 @@ namespace {
 		std::string message = format(fmt, args);
 		va_end(args);
 
-		char line[2200];
 		if (g_log) {
-			snprintf(line, sizeof(line), "[%7ld ms] %s\n", now_ms() - g_log_start_ms, message.c_str());
-			fputs(line, g_log);
+			fprintf(g_log, "[%7ld ms] %s\n", now_ms() - g_log_start_ms, message.c_str());
 			fflush(g_log);
 		}
 
@@ -226,16 +344,23 @@ namespace {
 		}
 	}
 
-	void log_open(const char* path)
+	void log_open()
 	{
-		if (!g_options.debug_log || g_log)
+		if (!g_options.debug_log) {
+			if (g_log)
+				fclose(g_log);
+			g_log = nullptr;
+			return;
+		}
+		if (g_log)
 			return;
 
-		g_log = fopen(path, "a");
-		if (g_log_start_ms == 0)
-			g_log_start_ms = now_ms();
+		struct stat st;
+		bool too_big = stat(kLogPath, &st) == 0 && st.st_size > kMaxLogSize;
+		g_log = fopen(kLogPath, too_big ? "w" : "a");
 	}
 
+	__attribute__((format(printf, 1, 2)))
 	void notify(const char* fmt, ...)
 	{
 		va_list args;
@@ -250,20 +375,17 @@ namespace {
 
 		snprintf(request.text, sizeof(request.text), "[ploader] %s", message.c_str());
 		sceKernelSendNotificationRequest(0, &request, sizeof(request), 0);
+		logf("notify: %s", message.c_str());
 	}
 
-	void console_out(const char* fmt, ...)
+	void idle(long ms)
 	{
-		if (!g_options.console_log)
-			return;
+		long until = now_ms() + ms;
 
-		va_list args;
-		va_start(args, fmt);
-		std::string message = format(fmt, args);
-		va_end(args);
-
-		printf("ploader: %s\n", message.c_str());
-		fflush(stdout);
+		for (long left = ms; left > 0 && !g_stop; left = until - now_ms()) {
+			if (web_wait(left))
+				break;
+		}
 	}
 
 	bool iequals(const std::string& a, const std::string& b)
@@ -276,6 +398,12 @@ namespace {
 				return false;
 		}
 		return true;
+	}
+
+	bool ends_with(const std::string& text, const char* suffix)
+	{
+		size_t length = strlen(suffix);
+		return text.size() > length && iequals(text.substr(text.size() - length), suffix);
 	}
 
 	std::string trim(const std::string& text)
@@ -291,10 +419,53 @@ namespace {
 		return text.substr(begin, end - begin);
 	}
 
+	std::string lower(std::string text)
+	{
+		for (char& c : text)
+			c = (char)tolower((unsigned char)c);
+		return text;
+	}
+
 	const char* file_name(const char* path)
 	{
 		const char* slash = strrchr(path, '/');
 		return slash ? slash + 1 : path;
+	}
+
+	bool is_plugin_file(const std::string& name)
+	{
+		return name[0] != '.' && (ends_with(name, ".prx") || ends_with(name, ".sprx"));
+	}
+
+	bool path_exists(const std::string& path)
+	{
+		struct stat st;
+		return stat(path.c_str(), &st) == 0;
+	}
+
+	std::vector<std::string> list_dir(const std::string& path)
+	{
+		std::vector<std::string> names;
+		DIR* d = opendir(path.c_str());
+
+		if (!d)
+			return names;
+
+		while (struct dirent* ent = readdir(d)) {
+			std::string name = ent->d_name;
+			if (name != "." && name != "..")
+				names.push_back(name);
+		}
+		closedir(d);
+
+		std::sort(names.begin(), names.end());
+		return names;
+	}
+
+	std::string firmware_text()
+	{
+		uint32_t version = kernel_get_fw_version();
+		return format("%x.%02x", version >> 24, (version >> 16) & 0xff);
 	}
 
 	bool process_is_alive(pid_t pid)
@@ -306,60 +477,83 @@ namespace {
 		return errno == EPERM;
 	}
 
-	int read_app_title_id(pid_t pid, std::string& out)
-	{
-		AppInfo info = {};
-
-		if (sceKernelGetAppInfo(pid, &info) != 0)
-			return -1;
-
-		size_t length = strnlen(info.title_id, sizeof(info.title_id));
-		if (length == 0)
-			return -1;
-
-		out.assign(info.title_id, length);
-		return 0;
-	}
-
 	std::string process_name(pid_t pid)
 	{
-		char name[0x20] = {};
+		char name[0x40] = {};
 
 		if (sceKernelGetProcessName(pid, name) != 0)
 			return {};
 		return name;
 	}
 
-	std::vector<pid_t> collect_process_ids()
+	bool is_game_title(const std::string& title)
 	{
-		int    mib[4] = { 1, 14, 8, 0 };
+		if (title.size() != 9)
+			return false;
+
+		for (size_t i = 0; i < title.size(); i++) {
+			if (i < 4 ? !isupper((unsigned char)title[i]) : !isdigit((unsigned char)title[i]))
+				return false;
+		}
+		return title.compare(0, 4, "NPXS") != 0;
+	}
+
+	// Some firmwares fill in the title and still return an error.
+	std::string read_app_title_id(pid_t pid)
+	{
+		AppInfo info = {};
+
+		sceKernelGetAppInfo(pid, &info);
+		return std::string(info.title_id, strnlen(info.title_id, sizeof(info.title_id)));
+	}
+
+	template <typename F>
+	void for_each_process(int what, int arg, F&& callback)
+	{
+		int    mib[4] = { CTL_KERN, KERN_PROC, what, arg };
 		size_t size = 0;
 
 		if (sysctl(mib, 4, nullptr, &size, nullptr, 0) < 0)
-			return {};
+			return;
 
-		std::vector<uint8_t> buffer(size > 4096 ? size : 4096);
+		std::vector<uint8_t> buffer(size + 16 * sizeof(struct kinfo_proc));
+		size = buffer.size();
 
 		if (sysctl(mib, 4, buffer.data(), &size, nullptr, 0) < 0)
-			return {};
+			return;
 
-		std::vector<pid_t> pids;
-		uint8_t* begin = buffer.data();
-		uint8_t* end = begin + size;
+		for (size_t offset = 0; offset + 0x4C <= size;) {
+			const struct kinfo_proc* entry = (const struct kinfo_proc*)(buffer.data() + offset);
+			int length = entry->ki_structsize;
 
-		for (uint8_t* entry = begin; entry + 0x4C <= end;) {
-			int length = *(int*)entry;
-			if (length < 0x4C || entry + length > end)
+			if (length < 0x4C || offset + length > size)
 				break;
-
-			pid_t pid = *(pid_t*)(entry + 0x48);
-			if (pid > 1)
-				pids.push_back(pid);
-
-			entry += length;
+			callback(*entry, (size_t)length);
+			offset += length;
 		}
+	}
 
+	std::vector<pid_t> find_game_processes()
+	{
+		std::vector<pid_t> pids;
+
+		for_each_process(KERN_PROC_PROC, 0, [&](const struct kinfo_proc& entry, size_t length) {
+			if (length >= offsetof(struct kinfo_proc, ki_comm) + sizeof(entry.ki_comm) && entry.ki_pid > 1 &&
+				entry.ki_stat != SZOMB && strncmp(entry.ki_comm, "eboot.bin", sizeof(entry.ki_comm)) == 0)
+				pids.push_back(entry.ki_pid);
+		});
 		return pids;
+	}
+
+	time_t process_start_time(pid_t pid)
+	{
+		time_t start = 0;
+
+		for_each_process(KERN_PROC_PID, pid, [&](const struct kinfo_proc& entry, size_t length) {
+			if (entry.ki_pid == pid && length >= offsetof(struct kinfo_proc, ki_start) + sizeof(entry.ki_start))
+				start = entry.ki_start.tv_sec;
+		});
+		return start;
 	}
 
 	void strip_comment(std::string& line)
@@ -416,7 +610,7 @@ namespace {
 		char* end = nullptr;
 		long parsed = strtol(value.c_str(), &end, 10);
 
-		if (end == value.c_str() || errno == ERANGE)
+		if (end == value.c_str() || errno == ERANGE || parsed < INT_MIN || parsed > INT_MAX)
 			return false;
 
 		while (*end == ' ' || *end == '\t')
@@ -444,7 +638,7 @@ namespace {
 			if (c == quote)
 				return out;
 
-			if (c == '\\' && i + 1 < value.size()) {
+			if (c == '\\' && quote == '"' && i + 1 < value.size()) {
 				char next = value[++i];
 				if (next == 'n')
 					out.push_back('\n');
@@ -463,6 +657,8 @@ namespace {
 
 	void set_warning(const std::string& warning)
 	{
+		if (g_warning.find(warning) != std::string::npos)
+			return;
 		if (!g_warning.empty())
 			g_warning += "; ";
 		g_warning += warning;
@@ -470,58 +666,107 @@ namespace {
 
 	std::string normalize_path(const std::string& path)
 	{
-		if (path.empty() || path.size() > 255 || path.find("..") != std::string::npos)
+		if (path.empty() || path.size() >= sizeof(LoadContext::path) || path.find("..") != std::string::npos)
 			return {};
 		if (path[0] == '/')
 			return path;
-		return std::string(kPluginDir) + path;
+
+		std::string full = std::string(kPluginDir) + path;
+		return full.size() < sizeof(LoadContext::path) ? full : std::string();
+	}
+
+	bool read_switch(const std::string& key, const std::string& value, int& out)
+	{
+		int parsed = 0;
+
+		if (!parse_bool(value, parsed)) {
+			set_warning("bad " + key + " value");
+			return false;
+		}
+		out = parsed;
+		return true;
+	}
+
+	bool read_number(const std::string& key, const std::string& value, int low, int high, int& out)
+	{
+		int parsed = 0;
+
+		if (!parse_int(value, parsed) || parsed < low || parsed > high) {
+			set_warning("bad " + key + " value");
+			return false;
+		}
+		out = parsed;
+		return true;
+	}
+
+	bool read_delay(const std::string& key, const std::string& value, int& out)
+	{
+		int parsed = 0;
+
+		if (iequals(key, "delay_s")) {
+			if (!read_number(key, value, 0, kMaxDelayMs / 1000, parsed))
+				return false;
+			out = parsed * 1000;
+			return true;
+		}
+		return read_number(key, value, 0, kMaxDelayMs, out);
+	}
+
+	// 1.x used restore_sandbox = false to leave /data open for the plugin.
+	void apply_restore_sandbox(const std::string& key, const std::string& value, int& keep_privileges)
+	{
+		int restore = 1;
+
+		if (read_switch(key, value, restore) && !restore) {
+			keep_privileges = 1;
+			g_options.expose_data = 1;
+		}
 	}
 
 	void apply_loader_option(const std::string& key, const std::string& value)
 	{
-		int parsed = 0;
-
-		if (iequals(key, "timeout_s")) {
-			if (!parse_int(value, parsed) || parsed < 1 || parsed > 3600)
-				set_warning("bad timeout_s value");
-			else
-				g_options.timeout_s = parsed;
-		}
-		else if (iequals(key, "debug_log")) {
-			if (!parse_bool(value, parsed))
-				set_warning("bad debug_log value");
-			else
-				g_options.debug_log = parsed;
-		}
-		else if (iequals(key, "console_log")) {
-			if (!parse_bool(value, parsed))
-				set_warning("bad console_log value");
-			else
-				g_options.console_log = parsed;
-		}
-		else if (iequals(key, "delay_ms") || iequals(key, "plugin_delay_ms")) {
-			if (!parse_int(value, parsed) || parsed < 0 || parsed > 60000)
-				set_warning("bad delay_ms value");
-			else
-				g_options.delay_ms = parsed;
-		}
-		else if (iequals(key, "expose_data")) {
-			if (!parse_bool(value, parsed))
-				set_warning("bad expose_data value");
-			else
-				g_options.expose_data = parsed;
-		}
+		if (iequals(key, "timeout_s"))
+			read_number(key, value, 0, 86400, g_options.timeout_s);
+		else if (iequals(key, "title") || iequals(key, "title_id"))
+			g_options.title = parse_string(value);
+		else if (iequals(key, "delay_ms") || iequals(key, "plugin_delay_ms") || iequals(key, "delay_s"))
+			read_delay(key, value, g_options.delay_ms);
+		else if (iequals(key, "inject") || iequals(key, "default_inject"))
+			read_switch(key, value, g_options.inject);
+		else if (iequals(key, "main_thread"))
+			read_switch(key, value, g_options.main_thread);
+		else if (iequals(key, "plugin_load"))
+			read_switch(key, value, g_options.call_entry);
+		else if (iequals(key, "keep_privileges"))
+			read_switch(key, value, g_options.keep_privileges);
+		else if (iequals(key, "full_data_access"))
+			read_switch(key, value, g_options.full_data);
+		else if (iequals(key, "restore_sandbox") || iequals(key, "default_restore_sandbox"))
+			apply_restore_sandbox(key, value, g_options.keep_privileges);
+		else if (iequals(key, "scan_existing"))
+			read_switch(key, value, g_options.scan_existing);
+		else if (iequals(key, "expose_data"))
+			read_switch(key, value, g_options.expose_data);
+		else if (iequals(key, "add_new"))
+			read_switch(key, value, g_options.add_new);
+		else if (iequals(key, "debug_log"))
+			read_switch(key, value, g_options.debug_log);
+		else if (iequals(key, "verbose"))
+			read_switch(key, value, g_options.verbose);
+		else if (iequals(key, "unlock_code"))
+			read_switch(key, value, g_options.unlock_code);
+		else if (iequals(key, "console_log"))
+			read_switch(key, value, g_options.console_log);
+		else if (iequals(key, "web"))
+			read_switch(key, value, g_options.web);
+		else if (iequals(key, "web_port"))
+			read_number(key, value, 1024, 65535, g_options.web_port);
 		else
 			set_warning("unknown option " + key);
 	}
 
-	void apply_plugin_option(PluginConfig& pending, bool& started,
-		const std::string& key, const std::string& value)
+	void apply_plugin_option(PluginConfig& pending, const std::string& key, const std::string& value)
 	{
-		int parsed = 0;
-
-		started = true;
-
 		if (iequals(key, "title") || iequals(key, "title_id")) {
 			pending.title = parse_string(value);
 			if (pending.title.empty())
@@ -532,43 +777,33 @@ namespace {
 			if (pending.path.empty())
 				set_warning("bad plugin path");
 		}
-		else if (iequals(key, "inject")) {
-			if (!parse_bool(value, parsed))
-				set_warning("bad inject value");
-			else
-				pending.inject = parsed;
-		}
-		else if (iequals(key, "delay_ms")) {
-			if (!parse_int(value, parsed) || parsed < 0 || parsed > 60000)
-				set_warning("bad delay_ms value");
-			else
-				pending.delay_ms = parsed;
-		}
-		else if (iequals(key, "main_thread")) {
-			if (!parse_bool(value, parsed))
-				set_warning("bad main_thread value");
-			else
-				pending.main_thread = parsed;
-		}
+		else if (iequals(key, "inject"))
+			read_switch(key, value, pending.inject);
+		else if (iequals(key, "delay_ms") || iequals(key, "delay_s"))
+			read_delay(key, value, pending.delay_ms);
+		else if (iequals(key, "main_thread"))
+			read_switch(key, value, pending.main_thread);
+		else if (iequals(key, "plugin_load"))
+			read_switch(key, value, pending.call_entry);
+		else if (iequals(key, "keep_privileges"))
+			read_switch(key, value, pending.keep_privileges);
+		else if (iequals(key, "full_data_access"))
+			read_switch(key, value, pending.full_data);
+		else if (iequals(key, "restore_sandbox"))
+			apply_restore_sandbox(key, value, pending.keep_privileges);
 		else
 			set_warning("unknown option " + key);
 	}
 
-	void flush_plugin(PluginConfig& pending, bool& started)
+	void flush_plugin(PluginConfig& pending)
 	{
-		if (!started)
-			return;
-
 		PluginConfig done = pending;
 		pending = PluginConfig();
-		started = false;
 
+		if (done.header_line < 0)
+			return;
 		if (done.path.empty()) {
 			set_warning("a plugin has no path");
-			return;
-		}
-		if (done.title.empty()) {
-			set_warning("plugin " + done.path + " has no title");
 			return;
 		}
 
@@ -582,123 +817,372 @@ namespace {
 		g_plugins.push_back(done);
 	}
 
-	bool config_load(const char* path)
+	bool split_line(const std::string& line, std::string& key, std::string& value)
 	{
-		g_options = Options();
-		g_plugins.clear();
-		g_warning.clear();
+		char quote = '\0';
 
+		for (size_t i = 0; i < line.size(); i++) {
+			char c = line[i];
+
+			if (quote != '\0') {
+				if (c == quote)
+					quote = '\0';
+			}
+			else if (c == '"' || c == '\'')
+				quote = c;
+			else if (c == '=') {
+				key = trim(line.substr(0, i));
+				value = trim(line.substr(i + 1));
+				return true;
+			}
+		}
+		return false;
+	}
+
+	std::vector<std::string> read_lines(const char* path, bool& ok)
+	{
 		std::ifstream file(path, std::ios::binary);
-		if (!file)
-			return false;
+
+		ok = (bool)file;
+		if (!ok)
+			return {};
 
 		std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 
-		if (text.size() >= 3 && (uint8_t)text[0] == 0xEF &&
-			(uint8_t)text[1] == 0xBB && (uint8_t)text[2] == 0xBF)
+		if (text.compare(0, 3, "\xEF\xBB\xBF") == 0)
 			text.erase(0, 3);
+		else if (text.compare(0, 2, "\xFF\xFE") == 0 || text.compare(0, 2, "\xFE\xFF") == 0)
+			text.erase(0, 2);
 
-		std::string normalized;
-		normalized.reserve(text.size());
-		for (char c : text) {
-			if (c == '\0')
-				continue;
-			if (c == '\r')
-				c = '\n';
-			normalized.push_back(c);
+		// Some editors save as UTF-16. Everything ploader needs is ASCII, so dropping
+		// the zero bytes is enough.
+		text.erase(std::remove(text.begin(), text.end(), '\0'), text.end());
+
+		std::vector<std::string> lines;
+		std::string line;
+
+		for (size_t i = 0; i < text.size(); i++) {
+			char c = text[i];
+
+			if (c == '\r' || c == '\n') {
+				lines.push_back(line);
+				line.clear();
+				if (c == '\r' && i + 1 < text.size() && text[i + 1] == '\n')
+					i++;
+			}
+			else
+				line.push_back(c);
 		}
+		if (!line.empty())
+			lines.push_back(line);
+		return lines;
+	}
 
+	void parse_toml(const std::vector<std::string>& lines)
+	{
 		enum Section { kNone, kLoader, kPlugin } section = kNone;
 		PluginConfig pending;
-		bool pending_started = false;
 
-		size_t cursor = 0;
-		while (cursor <= normalized.size()) {
-			size_t newline = normalized.find('\n', cursor);
-			std::string line = normalized.substr(
-				cursor, newline == std::string::npos ? std::string::npos
-				: newline - cursor);
+		for (size_t number = 0; number < lines.size(); number++) {
+			std::string line = lines[number];
 
 			strip_comment(line);
 			line = trim(line);
+			if (line.empty())
+				continue;
 
-			if (!line.empty()) {
-				bool is_header = line.front() == '[';
+			if (line.front() == '[') {
+				flush_plugin(pending);
 
-				if (is_header) {
-					flush_plugin(pending, pending_started);
+				size_t begin = line.compare(0, 2, "[[") == 0 ? 2 : 1;
+				size_t end = line.find(']', begin);
+				std::string table = end == std::string::npos
+					? std::string() : trim(line.substr(begin, end - begin));
 
-					size_t begin = 1;
-					bool array = begin < line.size() && line[begin] == '[';
-					if (array)
-						begin++;
-
-					size_t end = line.find(']', begin);
-					std::string table = end == std::string::npos
-						? std::string() : trim(line.substr(begin, end - begin));
-
-					if (iequals(table, "loader"))
-						section = kLoader;
-					else if (iequals(table, "plugin"))
-						section = kPlugin;
-					else {
-						set_warning("unknown table [" + table + "]");
-						section = kNone;
-					}
+				if (iequals(table, "loader")) {
+					section = kLoader;
+					g_loader_table.header_line = (int)number;
+					g_loader_table.last_line = (int)number;
+				}
+				else if (iequals(table, "plugin")) {
+					section = kPlugin;
+					pending.header_line = (int)number;
+					pending.last_line = (int)number;
 				}
 				else {
-					size_t equals = std::string::npos;
-					char quote = '\0';
-
-					for (size_t i = 0; i < line.size(); i++) {
-						char c = line[i];
-						if (quote != '\0') {
-							if (c == quote)
-								quote = '\0';
-							continue;
-						}
-						if (c == '"' || c == '\'') {
-							quote = c;
-							continue;
-						}
-						if (c == '=') {
-							equals = i;
-							break;
-						}
-					}
-
-					if (equals == std::string::npos)
-						set_warning("cannot read line: " + line);
-					else {
-						std::string key = trim(line.substr(0, equals));
-						std::string value = trim(line.substr(equals + 1));
-
-						if (section == kLoader)
-							apply_loader_option(key, value);
-						else if (section == kPlugin)
-							apply_plugin_option(pending, pending_started, key, value);
-						else
-							set_warning(key + " is outside any table");
-					}
+					set_warning("unknown table [" + table + "]");
+					section = kNone;
 				}
+				continue;
 			}
 
-			if (newline == std::string::npos)
-				break;
-			cursor = newline + 1;
+			std::string key;
+			std::string value;
+
+			if (!split_line(line, key, value))
+				set_warning("cannot read line: " + line);
+			else if (section == kLoader) {
+				apply_loader_option(key, value);
+				g_loader_table.key_lines[lower(key)] = (int)number;
+				g_loader_table.last_line = (int)number;
+			}
+			else if (section == kPlugin) {
+				apply_plugin_option(pending, key, value);
+				pending.key_lines[lower(key)] = (int)number;
+				pending.last_line = (int)number;
+			}
+			else
+				set_warning(key + " is outside any table");
 		}
 
-		flush_plugin(pending, pending_started);
+		flush_plugin(pending);
+	}
+
+	// ploader.ini from 1.0 and 1.1: [TITLE], then "path = true", "= 1" or "= 2".
+	void parse_ini(const std::vector<std::string>& lines)
+	{
+		std::string title;
+
+		for (std::string line : lines) {
+			strip_comment(line);
+			line = trim(line);
+			if (line.empty())
+				continue;
+
+			if (line.front() == '[' && line.back() == ']') {
+				title = trim(line.substr(1, line.size() - 2));
+				continue;
+			}
+
+			std::string key;
+			std::string value;
+			if (title.empty() || !split_line(line, key, value))
+				continue;
+
+			PluginConfig plugin;
+			plugin.title = title;
+			plugin.path = normalize_path(key);
+			plugin.inject = !iequals(value, "0") && !iequals(value, "false");
+			if (value == "2")
+				plugin.delay_ms = 15000;
+			if (!plugin.path.empty())
+				g_plugins.push_back(plugin);
+		}
+	}
+
+	bool config_load()
+	{
+		bool ok = false;
+
+		g_options = Options();
+		g_plugins.clear();
+		g_loader_table = PluginConfig();
+		g_lines.clear();
+		g_warning.clear();
+
+		std::vector<std::string> lines = read_lines(kConfigPath, ok);
+		if (ok) {
+			g_lines = lines;
+			parse_toml(lines);
+
+			struct stat st;
+			if (stat(kConfigPath, &st) == 0) {
+				g_config_mtime = st.st_mtime;
+				g_config_size = st.st_size;
+			}
+		}
+		else {
+			lines = read_lines(kOldConfigPath, ok);
+			if (!ok)
+				return false;
+			parse_ini(lines);
+		}
+
+		for (PluginConfig& plugin : g_plugins) {
+			if (plugin.title.empty())
+				plugin.title = g_options.title;
+			if (plugin.title.empty() && plugin.inject != 0)
+				set_warning(std::string(file_name(plugin.path.c_str())) + " has no title");
+		}
 		return true;
 	}
 
-	bool has_enabled_plugins()
+	bool config_save()
 	{
-		for (const PluginConfig& plugin : g_plugins) {
-			if (plugin.inject != 0)
-				return true;
+		std::string text;
+		std::string temporary = std::string(kConfigPath) + ".tmp";
+
+		for (const std::string& line : g_lines)
+			text += line + "\n";
+
+		FILE* file = fopen(temporary.c_str(), "wb");
+		if (!file)
+			return false;
+
+		bool written = fwrite(text.data(), 1, text.size(), file) == text.size();
+		written = fclose(file) == 0 && written;
+
+		if (!written || rename(temporary.c_str(), kConfigPath) != 0) {
+			logf("config: could not save %s (errno %d)", kConfigPath, errno);
+			unlink(temporary.c_str());
+			return false;
 		}
-		return false;
+		chmod(kConfigPath, 0666);
+		return true;
+	}
+
+	std::string quoted(const std::string& text)
+	{
+		std::string out = "\"";
+
+		for (char c : text) {
+			if (c == '"' || c == '\\')
+				out.push_back('\\');
+			out.push_back(c);
+		}
+		return out + "\"";
+	}
+
+	std::string short_path(const std::string& path)
+	{
+		return path.compare(0, strlen(kPluginDir), kPluginDir) == 0 ? path.substr(strlen(kPluginDir)) : path;
+	}
+
+	void append_plugin_lines(const std::string& title, const std::string& path, int inject)
+	{
+		if (!g_lines.empty() && !trim(g_lines.back()).empty())
+			g_lines.push_back("");
+		g_lines.push_back("[[plugin]]");
+		if (!title.empty() && !iequals(title, g_options.title))
+			g_lines.push_back("title = " + quoted(title));
+		g_lines.push_back("path = " + quoted(short_path(path)));
+		g_lines.push_back(std::string("inject = ") + (inject ? "true" : "false"));
+	}
+
+	void set_table_value(PluginConfig& table, const std::string& key, const std::string& value)
+	{
+		if (table.header_line < 0)
+			return;
+
+		auto known = table.key_lines.find(key);
+		if (known != table.key_lines.end() && known->second < (int)g_lines.size()) {
+			std::string& line = g_lines[known->second];
+			std::string bare = line;
+
+			strip_comment(bare);
+			std::string comment = line.substr(bare.size());
+			std::string indent = line.substr(0, line.find_first_not_of(" \t"));
+
+			line = indent + key + " = " + value;
+			if (!comment.empty())
+				line += " " + comment;
+			return;
+		}
+
+		int at = table.last_line + 1;
+		g_lines.insert(g_lines.begin() + at, key + " = " + value);
+
+		auto shift = [at](PluginConfig& other) {
+			if (other.header_line >= at)
+				other.header_line++;
+			if (other.last_line >= at)
+				other.last_line++;
+			for (auto& entry : other.key_lines) {
+				if (entry.second >= at)
+					entry.second++;
+			}
+		};
+		for (PluginConfig& plugin : g_plugins)
+			shift(plugin);
+		shift(g_loader_table);
+
+		table.key_lines[key] = at;
+		table.last_line = at;
+	}
+
+	void set_plugin_value(size_t index, const std::string& key, const std::string& value)
+	{
+		if (index < g_plugins.size())
+			set_table_value(g_plugins[index], key, value);
+	}
+
+	bool plugin_enabled(const PluginConfig& plugin)
+	{
+		return plugin.inject < 0 ? g_options.inject != 0 : plugin.inject != 0;
+	}
+
+	std::string only_title()
+	{
+		if (!g_options.title.empty())
+			return g_options.title;
+
+		std::string title;
+		for (const PluginConfig& plugin : g_plugins) {
+			if (plugin.title.empty() || plugin.title == "*")
+				continue;
+			if (title.empty())
+				title = plugin.title;
+			else if (!iequals(title, plugin.title))
+				return {};
+		}
+		return title;
+	}
+
+	std::vector<std::string> unlisted_plugins()
+	{
+		std::vector<std::string> names;
+
+		for (const std::string& name : list_dir(kPluginDir)) {
+			if (!is_plugin_file(name))
+				continue;
+
+			bool listed = false;
+			for (const PluginConfig& plugin : g_plugins)
+				listed = listed || iequals(file_name(plugin.path.c_str()), name);
+			if (!listed)
+				names.push_back(name);
+		}
+		return names;
+	}
+
+	int add_new_plugins()
+	{
+		std::string title = only_title();
+
+		if (!g_options.add_new || title.empty() || g_lines.empty())
+			return 0;
+
+		std::vector<std::string> names = unlisted_plugins();
+		if (names.empty())
+			return 0;
+
+		for (const std::string& name : names) {
+			append_plugin_lines(title, name, 0);
+			logf("config: added %s, switched off", name.c_str());
+		}
+		if (!config_save())
+			return 0;
+
+		config_load();
+		return (int)names.size();
+	}
+
+	bool write_first_config()
+	{
+		g_lines = {
+			"# Save this file any time, ploader picks up the changes by itself.",
+			"# Set inject = true on the plugin you want. One mod menu at a time.",
+			"",
+			"[loader]",
+			"# title = \"CUSA00000\"   # the game, for every plugin that does not name one",
+			"delay_s = 1              # seconds to wait once the game is up",
+			"",
+		};
+		for (const std::string& name : list_dir(kPluginDir)) {
+			if (is_plugin_file(name))
+				append_plugin_lines("", name, 0);
+		}
+		return config_save() && config_load();
 	}
 
 	std::vector<ResolvedPlugin> collect_plugins(const std::string& title)
@@ -706,46 +1190,41 @@ namespace {
 		std::vector<ResolvedPlugin> out;
 
 		auto add = [&](const PluginConfig& plugin) {
-			if (plugin.inject == 0)
+			if (!plugin_enabled(plugin) || out.size() >= kMaxPluginsPerTitle)
 				return;
 
 			for (const ResolvedPlugin& entry : out) {
 				if (iequals(entry.path, plugin.path))
 					return;
 			}
-			if ((int)out.size() >= kMaxPluginsPerTitle)
-				return;
 
 			ResolvedPlugin entry;
 			entry.path = plugin.path;
-			entry.delay_ms = plugin.delay_ms < 0 ? g_options.delay_ms : plugin.delay_ms;
-			entry.main_thread = plugin.main_thread != 0;
+			entry.delay_ms = std::max(plugin.delay_ms < 0 ? g_options.delay_ms : plugin.delay_ms, kMinDelayMs);
+			entry.main_thread = (plugin.main_thread < 0 ? g_options.main_thread : plugin.main_thread) != 0;
+			entry.call_entry = (plugin.call_entry < 0 ? g_options.call_entry : plugin.call_entry) != 0;
+			entry.keep_privileges = (plugin.keep_privileges < 0 ? g_options.keep_privileges : plugin.keep_privileges) != 0;
+			entry.full_data = (plugin.full_data < 0 ? g_options.full_data : plugin.full_data) != 0;
 			out.push_back(entry);
 		};
 
-		std::vector<const PluginConfig*> wildcards;
-		std::vector<const PluginConfig*> titled;
+		if (!is_game_title(title))
+			return out;
 
 		for (const PluginConfig& plugin : g_plugins) {
 			if (plugin.title == "*")
-				wildcards.push_back(&plugin);
-			else if (iequals(plugin.title, title))
-				titled.push_back(&plugin);
+				add(plugin);
 		}
-
-		for (const PluginConfig* plugin : wildcards)
-			add(*plugin);
-		for (const PluginConfig* plugin : titled)
-			add(*plugin);
-
+		for (const PluginConfig& plugin : g_plugins) {
+			if (iequals(plugin.title, title))
+				add(plugin);
+		}
 		return out;
 	}
 
 	bool target_is_ready(pid_t pid)
 	{
-		if (process_name(pid) != "eboot.bin")
-			return false;
-		return kernel_dynlib_mapbase_addr(pid, 0) > 0;
+		return process_name(pid) == "eboot.bin" && kernel_dynlib_mapbase_addr(pid, 0) > 0;
 	}
 
 	std::vector<std::string> module_name_candidates(const std::string& path)
@@ -758,21 +1237,12 @@ namespace {
 			std::string stem = base.substr(0, dot);
 			std::string extension = base.substr(dot);
 
-			candidates.push_back(stem);
 			if (iequals(extension, ".prx"))
 				candidates.push_back(stem + ".sprx");
 			else if (iequals(extension, ".sprx"))
 				candidates.push_back(stem + ".prx");
 		}
-
-		std::vector<std::string> names;
-		for (const std::string& name : candidates) {
-			if (!name.empty() &&
-				std::find(names.begin(), names.end(), name) == names.end())
-				names.push_back(name);
-		}
-
-		return names;
+		return candidates;
 	}
 
 	int find_module_handle(pid_t pid, const std::string& path, uint32_t& out_handle)
@@ -787,44 +1257,10 @@ namespace {
 		return -1;
 	}
 
-	int named_module_is_mapped(pid_t pid, const char* name)
+	bool plugin_is_loaded(pid_t pid, const std::string& path)
 	{
 		uint32_t handle = 0;
-
-		if (find_module_handle(pid, name, handle) != 0)
-			return 0;
-		return kernel_dynlib_mapbase_addr(pid, handle) > 0;
-	}
-
-	int target_observe(pid_t pid)
-	{
-		int observed = 0;
-
-		if (pid <= 1)
-			return 0;
-
-		if (process_name(pid) == "eboot.bin")
-			observed |= 1 << 0;
-		if (kernel_dynlib_mapbase_addr(pid, 0) > 0)
-			observed |= 1 << 1;
-		if (named_module_is_mapped(pid, "eboot.bin"))
-			observed |= 1 << 2;
-		if (named_module_is_mapped(pid, "/app0/eboot.bin"))
-			observed |= 1 << 3;
-		if (named_module_is_mapped(pid, "/app0/sce_module/libSceFios2.prx"))
-			observed |= 1 << 4;
-		if (named_module_is_mapped(pid, "libSceNet.sprx"))
-			observed |= 1 << 5;
-
-		return observed;
-	}
-
-	std::string target_observe_text(int observed)
-	{
-		return format("name=%d main=%d eboot=%d path=%d app=%d net=%d",
-			!!(observed & (1 << 0)), !!(observed & (1 << 1)),
-			!!(observed & (1 << 2)), !!(observed & (1 << 3)),
-			!!(observed & (1 << 4)), !!(observed & (1 << 5)));
+		return kernel_dynlib_handle(pid, file_name(path.c_str()), &handle) == 0 && handle != 0;
 	}
 
 #ifndef DT_NEEDED
@@ -843,12 +1279,6 @@ namespace {
 	constexpr int    kMaxDependencies = 32;
 	constexpr size_t kDependencyNameLen = 64;
 	constexpr long   kDynlibStringBase = 0x18;
-
-	struct PluginDeps {
-		bool                     readable = false;
-		std::string              reason;
-		std::vector<std::string> declared;
-	};
 
 	bool looks_like_module_name(const char* name, size_t length)
 	{
@@ -898,10 +1328,9 @@ namespace {
 			return;
 		}
 
-		if (memcmp(header.e_ident, "\x7f" "ELF", 4) != 0) {
-			deps.reason = "not an ELF module";
+		// Signed files keep their tables somewhere else and load without this.
+		if (memcmp(header.e_ident, "\x7f" "ELF", 4) != 0)
 			return;
-		}
 
 		if (header.e_phentsize != sizeof(Elf64_Phdr) || header.e_phnum == 0 || header.e_phnum > 64) {
 			deps.reason = format("unexpected program headers (%u)", header.e_phnum);
@@ -967,9 +1396,8 @@ namespace {
 
 	const PluginDeps& plugin_deps(const std::string& path)
 	{
-		static std::map<std::string, PluginDeps> cache;
-		auto cached = cache.find(path);
-		if (cached != cache.end())
+		auto cached = g_deps.find(path);
+		if (cached != g_deps.end())
 			return cached->second;
 
 		PluginDeps deps;
@@ -980,29 +1408,23 @@ namespace {
 		else {
 			read_declared_dependencies(file, deps);
 			fclose(file);
-			deps.readable = deps.reason.empty();
 		}
+		if (!deps.reason.empty())
+			logf("%s: %s, not waiting for its libraries", path.c_str(), deps.reason.c_str());
 
-		return cache.emplace(path, deps).first->second;
+		return g_deps.emplace(path, deps).first->second;
 	}
 
-	bool dependency_is_loaded(pid_t pid, const std::string& name)
+	std::vector<std::string> missing_dependencies(pid_t pid, const std::string& path)
 	{
-		uint32_t handle = 0;
-		return find_module_handle(pid, name, handle) == 0;
-	}
+		std::vector<std::string> missing;
 
-	int missing_dependencies(pid_t pid, const std::string& path,
-		std::vector<std::string>& missing)
-	{
-		const PluginDeps& deps = plugin_deps(path);
-
-		missing.clear();
-		for (const std::string& name : deps.declared) {
-			if (!dependency_is_loaded(pid, name))
+		for (const std::string& name : plugin_deps(path).declared) {
+			uint32_t handle = 0;
+			if (find_module_handle(pid, name, handle) != 0)
 				missing.push_back(name);
 		}
-		return (int)missing.size();
+		return missing;
 	}
 
 	std::string join_names(const std::vector<std::string>& names)
@@ -1014,466 +1436,128 @@ namespace {
 		return out;
 	}
 
-	std::string dependencies_text(pid_t pid, const std::string& path)
+	const char* explain_load_error(uint32_t code)
 	{
-		const PluginDeps& deps = plugin_deps(path);
-
-		if (!deps.readable)
-			return format("deps unreadable (%s)", deps.reason.c_str());
-		if (deps.declared.empty())
-			return "no deps declared";
-
-		std::vector<std::string> missing;
-		missing_dependencies(pid, path, missing);
-		int loaded = (int)deps.declared.size() - (int)missing.size();
-
-		if (missing.empty())
-			return format("deps %d/%d loaded", loaded, (int)deps.declared.size());
-		return format("deps %d/%d loaded, missing %s", loaded,
-			(int)deps.declared.size(), join_names(missing).c_str());
-	}
-
-	void log_plugin_deps(const std::string& path)
-	{
-		const PluginDeps& deps = plugin_deps(path);
-
-		if (!deps.readable)
-			logf("deps %s: unreadable (%s); injection will not wait for libraries",
-				path.c_str(), deps.reason.c_str());
-		else if (deps.declared.empty())
-			logf("deps %s: none declared", path.c_str());
-		else {
-			logf("deps %s: %d declared: %s", path.c_str(),
-				(int)deps.declared.size(), join_names(deps.declared).c_str());
+		switch (code) {
+		case 0x80020002:
+			return "the game cannot see the file";
+		case kErrorBadFormat:
+			return "not a plugin this game can use, wrong format or not signed";
+		case 0x8002000C:
+			return "the game is out of memory";
+		case 0x8002000D:
+			return "the console denied access to the file";
+		case kErrorNotReady:
+			return "the game is not ready";
+		default:
+			return "the console refused it";
 		}
 	}
 
-	int call_ptrace(int request, pid_t pid, caddr_t addr, int data)
+	std::string sfo_text(const std::string& sfo, const char* wanted)
 	{
-		pid_t self = getpid();
-		static int warned = 0;
+		auto number = [&](size_t at, size_t size) {
+			uint32_t value = 0;
+			if (at + size <= sfo.size())
+				memcpy(&value, sfo.data() + at, size);
+			return (size_t)value;
+		};
 
-		uint64_t saved = kernel_get_ucred_authid(self);
-		if (!saved) {
-			if (!warned) {
-				warned = 1;
-				logf("own authid read as 0 (read failed); using debugger identity");
-			}
-			saved = kAuthidDebugger;
+		if (sfo.compare(0, 4, std::string("\0PSF", 4)) != 0)
+			return {};
+
+		for (size_t i = 0; i < number(0x10, 4) && i < 256; i++) {
+			size_t entry = 0x14 + i * 16;
+			size_t key = number(0x08, 4) + number(entry, 2);
+			size_t value = number(0x0c, 4) + number(entry + 12, 4);
+			size_t length = number(entry + 4, 4);
+
+			if (key < sfo.size() && strcmp(sfo.c_str() + key, wanted) == 0 && value <= sfo.size())
+				return std::string(sfo.c_str() + value, strnlen(sfo.c_str() + value, std::min(length, sfo.size() - value)));
 		}
-
-		kernel_set_ucred_authid(self, kAuthidDebugger);
-		int rc = (int)syscall(SYS_ptrace, request, pid, addr, data);
-		int saved_errno = errno;
-		kernel_set_ucred_authid(self, saved);
-		errno = saved_errno;
-		return rc;
+		return {};
 	}
 
-	int wait_for_stop(pid_t pid, int* status, int timeout_ms)
+	std::string game_version(const std::string& title)
 	{
-		for (int waited = 0;; waited += 10) {
-			pid_t rc = waitpid(pid, status, WNOHANG);
-			if (rc == pid)
-				return 1;
-			if (rc < 0) {
-				if (errno == EINTR)
-					continue;
-				return -1;
-			}
-			if (waited >= timeout_ms)
-				return 0;
-			usleep(10000);
+		for (const char* dir : kGameInfoDirs) {
+			std::ifstream file(dir + title + "/param.sfo", std::ios::binary);
+			std::string sfo((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+			std::string version = sfo_text(sfo, "APP_VER");
+
+			if (!version.empty())
+				return version[0] == '0' ? version.substr(1) : version;
 		}
+		return {};
 	}
 
-	int remote_attach(pid_t pid)
-	{
-		if (pid <= 1)
-			return -1;
-
-		for (int attempt = 0; attempt < 3; attempt++) {
-			if (call_ptrace(PT_ATTACH, pid, nullptr, 0) != 0) {
-				int attach_errno = errno;
-				logf("attach: PT_ATTACH refused (errno %d) attempt %d", attach_errno,
-					attempt + 1);
-				if (attach_errno == ESRCH)
-					return -1;
-				usleep(300000);
-				continue;
-			}
-
-			int status = 0;
-			int stopped = wait_for_stop(pid, &status, 2000);
-			int wait_errno = errno;
-
-			if (stopped > 0) {
-				struct reg regs;
-				if (call_ptrace(PT_GETREGS, pid, (caddr_t)&regs, 0) == 0) {
-					logf("attach: stopped (status %#x, signal %d), rip=%#llx rsp=%#llx",
-						status, WSTOPSIG(status),
-						(unsigned long long)regs.r_rip,
-						(unsigned long long)regs.r_rsp);
-					return 0;
-				}
-				logf("attach: stop did not answer registers (status %#x)", status);
-			}
-			else {
-				logf("attach: no stop within 2000 ms (wait=%d status=%#x errno=%d)",
-					stopped, status, wait_errno);
-			}
-
-			call_ptrace(PT_DETACH, pid, nullptr, 0);
-
-			if (stopped < 0 && wait_errno == ESRCH)
-				return -1;
-			usleep(300000);
-		}
-
-		return -1;
-	}
-
-	int remote_detach(pid_t pid)
-	{
-		int rc = call_ptrace(PT_DETACH, pid, nullptr, 0);
-		if (rc != 0)
-			logf("detach: PT_DETACH failed (errno %d): title may be stopped", errno);
-		return rc;
-	}
-
-	int remote_read(pid_t pid, intptr_t src, void* dst, size_t len)
-	{
-		struct ptrace_io_desc io = {};
-		io.piod_op = PIOD_READ_D;
-		io.piod_offs = (void*)src;
-		io.piod_addr = dst;
-		io.piod_len = len;
-		return call_ptrace(PT_IO, pid, (caddr_t)&io, 0);
-	}
-
-	int remote_write(pid_t pid, const void* src, intptr_t dst, size_t len)
-	{
-		struct ptrace_io_desc io = {};
-		io.piod_op = PIOD_WRITE_D;
-		io.piod_offs = (void*)dst;
-		io.piod_addr = (void*)src;
-		io.piod_len = len;
-		return call_ptrace(PT_IO, pid, (caddr_t)&io, 0);
-	}
-
-	int remote_read_running(pid_t pid, intptr_t src, void* dst, size_t len)
-	{
-		uint8_t* out = (uint8_t*)dst;
-		size_t done = 0;
-
-		memset(dst, 0, len);
-
-		while (done < len) {
-			intptr_t paddr = 0;
-			size_t chunk = 0;
-
-			if (kernel_proc_getpaddr(pid, src + (intptr_t)done, &paddr, &chunk) != 0)
-				break;
-			if (chunk > len - done)
-				chunk = len - done;
-			if (chunk == 0)
-				break;
-			if (kernel_copyout(KERNEL_ADDRESS_DMAP_BASE + paddr, out + done,
-				chunk) != 0)
-				break;
-
-			done += chunk;
-		}
-
-		if (done == len)
-			return 0;
-
-		if (remote_attach(pid) != 0)
-			return -1;
-
-		int rc = remote_read(pid, src, dst, len);
-		remote_detach(pid);
-		if (rc != 0)
-			memset(dst, 0, len);
-		return rc;
-	}
-
-	intptr_t remote_resolve_nid(pid_t pid, const char* nid)
-	{
-		intptr_t addr = kernel_dynlib_resolve(pid, 0x1, nid);
-		return addr ? addr : kernel_dynlib_resolve(pid, 0x2001, nid);
-	}
-
-	bool loader_is_up(pid_t pid, intptr_t& load_fn, intptr_t& pthread_fn)
-	{
-		load_fn = remote_resolve_nid(pid, kNidLoadStartModule);
-		pthread_fn = remote_resolve_nid(pid, kNidPthreadCreate);
-		return load_fn != 0 && pthread_fn != 0;
-	}
-
-	uintptr_t private_entry_stack(uintptr_t interrupted_rsp)
-	{
-		return (interrupted_rsp & ~(uintptr_t)0xf) - (uintptr_t)0x108;
-	}
-
-	int step_until_return(pid_t pid, struct reg* live, uintptr_t entry_rsp)
-	{
-		long started = now_ms();
-
-		while ((uintptr_t)live->r_rsp <= entry_rsp) {
-			if (now_ms() - started > 5000)
-				return -1;
-
-			if (call_ptrace(PT_STEP, pid, (caddr_t)1, 0) != 0)
-				return -1;
-
-			int status = 0;
-			for (;;) {
-				pid_t waited = waitpid(pid, &status, WNOHANG);
-				if (waited == pid)
-					break;
-				if (waited < 0)
-					return -1;
-				if (now_ms() - started > 5000)
-					return -1;
-				usleep(1000);
-			}
-
-			if (!WIFSTOPPED(status))
-				return -1;
-
-			if (call_ptrace(PT_GETREGS, pid, (caddr_t)live, 0) != 0)
-				return -1;
-		}
-		return 0;
-	}
-
-	long remote_syscall(pid_t pid, int sysno, uint64_t arg1, uint64_t arg2,
-		uint64_t arg3, uint64_t arg4, uint64_t arg5, uint64_t arg6)
-	{
-		intptr_t stub = remote_resolve_nid(pid, kNidGetpid);
-		if (!stub)
-			return -1;
-
-		struct reg saved;
-		if (call_ptrace(PT_GETREGS, pid, (caddr_t)&saved, 0) != 0)
-			return -1;
-
-		struct reg live = saved;
-		live.r_rip = stub + 0xa;
-		live.r_rsp = private_entry_stack(saved.r_rsp);
-		live.r_rax = (uint64_t)sysno;
-		live.r_rdi = arg1;
-		live.r_rsi = arg2;
-		live.r_rdx = arg3;
-		live.r_r10 = arg4;
-		live.r_r8 = arg5;
-		live.r_r9 = arg6;
-
-		if (call_ptrace(PT_SETREGS, pid, (caddr_t)&live, 0) != 0) {
-			call_ptrace(PT_SETREGS, pid, (caddr_t)&saved, 0);
-			return -1;
-		}
-
-		if (step_until_return(pid, &live, (uintptr_t)live.r_rsp) != 0) {
-			call_ptrace(PT_SETREGS, pid, (caddr_t)&saved, 0);
-			return -1;
-		}
-
-		long result = (long)live.r_rax;
-		call_ptrace(PT_SETREGS, pid, (caddr_t)&saved, 0);
-		return result;
-	}
-
-	bool valid_mapping(intptr_t page, bool aligned = false)
-	{
-		if (page < 0x10000 || page >= (intptr_t)0x0000800000000000LL)
-			return false;
-		return !aligned || (page & (kRegionBlock - 1)) == 0;
-	}
-
-	int remote_access(pid_t pid, const std::string& path, int& code)
-	{
-		code = 0;
-
-		if (pid <= 1 || path.empty())
-			return -1;
-
-		if (remote_attach(pid) != 0) {
-			code = EIO;
-			return -1;
-		}
-
-		constexpr size_t kProbePage = 0x1000;
-		intptr_t page = (intptr_t)remote_syscall(pid, SYS_mmap, 0, kProbePage,
-			PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-		int rc = -1;
-
-		if (valid_mapping(page)) {
-			if (remote_write(pid, path.c_str(), page, path.size() + 1) == 0) {
-				long result = remote_syscall(pid, SYS_access, (uint64_t)page,
-					R_OK, 0, 0, 0, 0);
-				rc = (int)result;
-				code = rc;
-			}
-			remote_syscall(pid, SYS_munmap, (uint64_t)page, kProbePage, 0, 0, 0, 0);
-		}
-		else
-			code = ENOMEM;
-
-		remote_detach(pid);
-		return rc;
-	}
-
-	void remote_release_region(pid_t pid, intptr_t region)
-	{
-		if (region)
-			remote_syscall(pid, SYS_munmap, (uint64_t)region, kRegionSize,
-				0, 0, 0, 0);
-		remote_detach(pid);
-	}
-
-	intptr_t remote_new_region(pid_t pid)
-	{
-		intptr_t region = (intptr_t)remote_syscall(pid, SYS_mmap, 0, kRegionSize,
-			PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-		if (valid_mapping(region, true))
-			return region;
-
-		logf("  remote mmap returned %#lx", (unsigned long)region);
-		remote_release_region(pid, region);
-		return 0;
-	}
-
-	constexpr int kStubStackTopOffset = 0x02;
-	constexpr int kStubArg1Offset = 0x2f;
-	constexpr int kStubArg2Offset = 0x39;
-	constexpr int kStubArg3Offset = 0x43;
-	constexpr int kStubArg4Offset = 0x4d;
-	constexpr int kStubFunctionOffset = 0x5d;
-	constexpr int kStubResultOffset = 0x69;
-	constexpr int kStubSavedRspOffset = 0x91;
-	constexpr int kStubSavedRipOffset = 0x9f;
-	constexpr int kCallStubSize = 0xa7;
-
-	const uint8_t kCallStub[] = {
-		0x48, 0xbc, 0, 0, 0, 0, 0, 0, 0, 0,
-		0x9c,
-		0x50, 0x51, 0x52, 0x53, 0x55, 0x56, 0x57,
-		0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53,
-		0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
-		0x48, 0x89, 0xe5,
-		0x48, 0x83, 0xe4, 0xf0,
-		0x48, 0x83, 0xec, 0x20,
-		0x48, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0,
-		0x48, 0xbe, 0, 0, 0, 0, 0, 0, 0, 0,
-		0x48, 0xba, 0, 0, 0, 0, 0, 0, 0, 0,
-		0x48, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0,
-		0x45, 0x31, 0xc0,
-		0x45, 0x31, 0xc9,
-		0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,
-		0xff, 0xd0,
-		0x48, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0,
-		0x48, 0x89, 0x01,
-		0x48, 0x89, 0xec,
-		0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c,
-		0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58,
-		0x5f, 0x5e, 0x5d, 0x5b, 0x5a, 0x59, 0x58,
-		0x9d,
-		0x48, 0xbc, 0, 0, 0, 0, 0, 0, 0, 0,
-		0xff, 0x25, 0, 0, 0, 0,
-		0, 0, 0, 0, 0, 0, 0, 0,
-	};
-	static_assert(sizeof(kCallStub) == kCallStubSize, "call stub changed shape");
-
-	const uint8_t kLoadThreadStub[] = {
-		0x55,
-		0x48, 0x89, 0xe5,
-		0x48, 0x83, 0xe4, 0xf0,
-		0x48, 0x83, 0xec, 0x20,
-		0x48, 0x89, 0x7c, 0x24, 0x10,
-		0x48, 0x8b, 0x07,
-		0x48, 0x8b, 0x7f, 0x08,
-		0x31, 0xf6,
-		0x31, 0xd2,
-		0x31, 0xc9,
-		0x45, 0x31, 0xc0,
-		0x45, 0x31, 0xc9,
-		0xff, 0xd0,
-		0x48, 0x8b, 0x54, 0x24, 0x10,
-		0x48, 0x89, 0x42, 0x10,
-		0xc9,
-		0xc3,
+	struct FileCheck {
+		std::string problem;
+		std::vector<std::string> data_paths;
 	};
 
-	const uint8_t kMainCallStub[] = {
-		0x55,
-		0x48, 0x89, 0xe5,
-		0x48, 0x83, 0xe4, 0xf0,
-		0x48, 0x83, 0xec, 0x28,
-		0x49, 0xbf,
-		0, 0, 0, 0, 0, 0, 0, 0,
-		0x31, 0xf6,
-		0x31, 0xd2,
-		0x31, 0xc9,
-		0x45, 0x31, 0xc0,
-		0x45, 0x31, 0xc9,
-		0x41, 0xff, 0xd7,
-		0x48, 0x89, 0xec,
-		0x5d,
-		0xcc,
-	};
-	constexpr size_t kMainCallFnOffset = 14;
-
-	int remote_start_call(pid_t pid, const RemoteCall& call)
+	FileCheck check_plugin_file(const std::string& path, const std::string& title)
 	{
-		static const int arg_offsets[4] = { kStubArg1Offset, kStubArg2Offset, kStubArg3Offset, kStubArg4Offset };
+		FileCheck check;
+		std::ifstream file(path, std::ios::binary);
 
-		if (pid <= 1 || !call.stub || !call.stack_top || !call.function || !call.result_slot)
-			return -1;
+		std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 
-		struct reg interrupted;
-		if (call_ptrace(PT_GETREGS, pid, (caddr_t)&interrupted, 0) != 0)
-			return -1;
+		size_t elf = text.substr(0, 0x1000).find("\x7f" "ELF");
+		if (text.empty())
+			check.problem = "the file is empty";
+		else if (elf == std::string::npos)
+			check.problem = "this is not a plugin file";
+		else if (elf == 0)
+			check.problem = "the file is not signed";
+		else if (elf + 8 < text.size() && (uint8_t)text[elf + 8] < 2 && title.compare(0, 4, "PPSA") == 0)
+			check.problem = "this is a PS4 plugin and the game is a PS5 one";
 
-		uint8_t code[kCallStubSize];
-		uint64_t value = (uint64_t)call.stack_top;
+		for (size_t at = text.find("/data/"); at != std::string::npos; at = text.find("/data/", at + 1)) {
+			size_t end = at;
 
-		memcpy(code, kCallStub, sizeof(code));
-		memcpy(code + kStubStackTopOffset, &value, sizeof(value));
-		for (int i = 0; i < 4; i++) {
-			value = call.args[i];
-			memcpy(code + arg_offsets[i], &value, sizeof(value));
+			while (end < text.size() && end - at < 200 && isgraph((unsigned char)text[end]) &&
+				text[end] != '%' && text[end] != '"' && text[end] != '*')
+				end++;
+
+			std::string found = text.substr(at, end - at);
+			if (end < text.size() && text[end] == '%')
+				found = found.substr(0, found.rfind('/') + 1);
+
+			if (found.size() > strlen("/data/") && found.find("..") == std::string::npos &&
+				std::find(check.data_paths.begin(), check.data_paths.end(), found) == check.data_paths.end() &&
+				check.data_paths.size() < 64)
+				check.data_paths.push_back(found);
 		}
-		value = (uint64_t)call.function;
-		memcpy(code + kStubFunctionOffset, &value, sizeof(value));
-		value = (uint64_t)call.result_slot;
-		memcpy(code + kStubResultOffset, &value, sizeof(value));
-		value = (uint64_t)interrupted.r_rsp;
-		memcpy(code + kStubSavedRspOffset, &value, sizeof(value));
-		value = (uint64_t)interrupted.r_rip;
-		memcpy(code + kStubSavedRipOffset, &value, sizeof(value));
+		return check;
+	}
 
-		if (remote_write(pid, code, call.stub, sizeof(code)) != 0) {
-			logf("  arm: writing the call stub failed");
-			return -1;
+	std::string absent_folders(const std::vector<std::string>& data_paths)
+	{
+		std::vector<std::string> absent;
+
+		for (const std::string& path : data_paths) {
+			size_t end = path.find('/', strlen("/data/"));
+			std::string folder = path.substr(0, end);
+
+			if (folder.find('.') == std::string::npos && !path_exists(PLOADER_ROOT + folder) &&
+				std::find(absent.begin(), absent.end(), folder) == absent.end())
+				absent.push_back(folder);
 		}
+		return join_names(absent);
+	}
 
-		if (kernel_mprotect(pid, call.stub & ~(intptr_t)(kRegionBlock - 1),
-			kRegionBlock, PROT_READ | PROT_EXEC) != 0) {
-			logf("  arm: mprotect failed");
-			return -1;
+	// Some menus are only a starter that loads the real one from /data.
+	std::vector<std::string> named_parts(const std::vector<std::string>& data_paths, const std::string& plugin)
+	{
+		std::vector<std::string> parts;
+
+		for (const std::string& path : data_paths) {
+			if (is_plugin_file(file_name(path.c_str())) && path_exists(PLOADER_ROOT + path) &&
+				!iequals(file_name(path.c_str()), file_name(plugin.c_str())))
+				parts.push_back(path);
 		}
-
-		struct reg armed = interrupted;
-		armed.r_rip = (uint64_t)call.stub;
-		if (call_ptrace(PT_SETREGS, pid, (caddr_t)&armed, 0) != 0) {
-			logf("  arm: setting rip failed");
-			return -1;
-		}
-
-		logf("arm: thread was at rip=%#llx rsp=%#llx", (unsigned long long)interrupted.r_rip, (unsigned long long)interrupted.r_rsp);
-		return 0;
+		return parts;
 	}
 
 	bool capture_credentials(pid_t pid, Credentials& out)
@@ -1540,28 +1624,62 @@ namespace {
 			kernel_set_proc_jaildir(pid, root) == 0;
 	}
 
-	bool restore_credentials(pid_t pid, const Credentials& creds)
+	// The user, the authority id and the root folder always go back, even with
+	// keep_privileges: saves and /app0 break without them.
+	bool restore_credentials(pid_t pid, const Credentials& creds, bool keep_privileges = false)
 	{
 		if (pid <= 1 || !creds.ucred)
 			return false;
 
-		if (kernel_set_ucred_uid(pid, creds.uid) != 0 ||
-			kernel_set_ucred_ruid(pid, creds.ruid) != 0 ||
-			kernel_set_ucred_svuid(pid, creds.svuid) != 0 ||
-			kernel_set_ucred_rgid(pid, creds.rgid) != 0 ||
-			kernel_set_ucred_svgid(pid, creds.svgid) != 0 ||
-			kernel_set_ucred_authid(pid, creds.authid) != 0 ||
-			kernel_set_ucred_caps(pid, creds.caps) != 0 ||
-			kernel_set_ucred_attrs(pid, creds.attrs) != 0)
-			return false;
+		bool restored = kernel_set_ucred_uid(pid, creds.uid) == 0 &&
+			kernel_set_ucred_ruid(pid, creds.ruid) == 0 &&
+			kernel_set_ucred_svuid(pid, creds.svuid) == 0 &&
+			kernel_set_ucred_rgid(pid, creds.rgid) == 0 &&
+			kernel_set_ucred_svgid(pid, creds.svgid) == 0 &&
+			kernel_set_ucred_authid(pid, creds.authid) == 0;
 
-		if (kernel_set_proc_rootdir(pid, creds.rootdir) != 0 ||
-			kernel_set_proc_jaildir(pid, creds.jaildir) != 0)
-			return false;
+		if (!keep_privileges)
+			restored = kernel_set_ucred_caps(pid, creds.caps) == 0 &&
+				kernel_set_ucred_attrs(pid, creds.attrs) == 0 && restored;
 
-		kernel_copyin(&creds.ngroups, creds.ucred + 0x10, sizeof(creds.ngroups));
-		return true;
+		restored = kernel_set_proc_rootdir(pid, creds.rootdir) == 0 &&
+			kernel_set_proc_jaildir(pid, creds.jaildir) == 0 && restored;
+
+		// The load can take a while, so the address from before it may be stale.
+		intptr_t ucred = kernel_get_proc_ucred(pid);
+		return ucred && kernel_copyin(&creds.ngroups, ucred + 0x10, sizeof(creds.ngroups)) == 0 && restored;
 	}
+
+	class Elevated {
+	public:
+		Elevated()
+		{
+			captured = capture_credentials(getpid(), self);
+			authid = captured ? self.authid : kernel_get_ucred_authid(getpid());
+
+			if (kernel_set_ucred_authid(getpid(), kAuthidSystem) != 0 || !grant_ucred(getpid()))
+				logf("cannot raise ploader's own privileges (errno %d)", errno);
+		}
+
+		~Elevated()
+		{
+			int saved_errno = errno;
+
+			if (captured)
+				restore_credentials(getpid(), self);
+			else if (authid)
+				kernel_set_ucred_authid(getpid(), authid);
+			errno = saved_errno;
+		}
+
+		Elevated(const Elevated&) = delete;
+		Elevated& operator=(const Elevated&) = delete;
+
+	private:
+		Credentials self;
+		bool captured = false;
+		uint64_t authid = 0;
+	};
 
 	int mount_nullfs(const char* source, const char* target)
 	{
@@ -1576,495 +1694,1110 @@ namespace {
 		return nmount(iov, 6, 0);
 	}
 
-	constexpr int kDataTreeDepth = 8;
-
-	struct TreeWidenStats {
-		int files = 0;
-		int dirs = 0;
-		int chmod_fail = 0;
-		int chown_fail = 0;
-	};
-
-	bool has_module_extension(const char* name)
+	// After a crash the old sandbox can still be there. The newest one with the game
+	// in it is the live one.
+	std::string find_sandbox_root(const std::string& title)
 	{
-		size_t length = strlen(name);
-
-		return (length > 4 && iequals(name + length - 4, ".prx")) ||
-			(length > 5 && iequals(name + length - 5, ".sprx")) ||
-			(length > 4 && iequals(name + length - 4, ".elf"));
-	}
-
-	void widen_tree_to_title(const char* dir, int depth, uid_t owner,
-		gid_t group, bool change_owner, TreeWidenStats& stats)
-	{
-		DIR* d = opendir(dir);
-		if (!d)
-			return;
-
-		struct dirent* ent;
-		while ((ent = readdir(d))) {
-			const char* name = ent->d_name;
-			if (name[0] == '.' && (!name[1] ||
-				(name[1] == '.' && !name[2])))
-				continue;
-
-			std::string path = std::string(dir) + "/" + name;
-
-			struct stat st;
-			if (lstat(path.c_str(), &st) != 0)
-				continue;
-
-			if (S_ISDIR(st.st_mode)) {
-				if (chmod(path.c_str(), 0777) != 0)
-					stats.chmod_fail++;
-				else
-					stats.dirs++;
-
-				if (change_owner && lchown(path.c_str(), owner, group) != 0)
-					stats.chown_fail++;
-
-				if (depth < kDataTreeDepth)
-					widen_tree_to_title(path.c_str(), depth + 1, owner, group,
-						change_owner, stats);
-			}
-			else if (S_ISREG(st.st_mode)) {
-				mode_t mode = has_module_extension(name) ?
-					0777 : (0666 | (st.st_mode & 0111));
-
-				if (chmod(path.c_str(), mode) != 0)
-					stats.chmod_fail++;
-				else
-					stats.files++;
-
-				if (change_owner && lchown(path.c_str(), owner, group) != 0)
-					stats.chown_fail++;
-			}
-		}
-		closedir(d);
-	}
-
-	void repair_data_tree(uid_t owner, gid_t group)
-	{
-		TreeWidenStats stats;
-
-		widen_tree_to_title("/data", 0, owner, group, true, stats);
-		logf("bind: relaxed %d file(s) and %d dir(s) below /data "
-			"(%d chmod fails, %d chown fails)", stats.files, stats.dirs,
-			stats.chmod_fail, stats.chown_fail);
-	}
-
-	void repair_data_tree_as_system(uid_t owner, gid_t group)
-	{
-		Credentials self;
-		bool captured = capture_credentials(getpid(), self);
-		uint64_t saved_authid = captured ? self.authid :
-			kernel_get_ucred_authid(getpid());
-
-		int authid_rc = kernel_set_ucred_authid(getpid(), kAuthidSystem);
-		bool elevated = authid_rc == 0 && grant_ucred(getpid());
-
-		if (elevated)
-			repair_data_tree(owner, group);
-		else
-			logf("bind: cannot elevate own privileges for chmod/chown "
-				"(authidrc %d, errno %d)", authid_rc, errno);
-
-		if (captured)
-			restore_credentials(getpid(), self);
-		else if (saved_authid)
-			kernel_set_ucred_authid(getpid(), saved_authid);
-	}
-
-	void repair_target_data(pid_t pid)
-	{
-		uid_t owner = kernel_get_ucred_uid(pid);
-		gid_t group = kernel_get_ucred_rgid(pid);
-
-		if (owner == (uid_t)-1)
-			owner = getuid();
-		if (group == (gid_t)-1)
-			group = getgid();
-
-		repair_data_tree_as_system(owner, group);
-	}
-
-	std::string find_sandbox_root(const std::string& title, pid_t pid)
-	{
-		char link[PATH_MAX];
-		char proc_path[64];
-		snprintf(proc_path, sizeof(proc_path), "/proc/%d/root", (int)pid);
-
-		ssize_t len = readlink(proc_path, link, sizeof(link) - 1);
-		if (len > 0) {
-			link[len] = '\0';
-			std::string path(link);
-			std::string needle = "/mnt/sandbox/" + title + "_";
-			if (path.find(needle) == 0)
-				return path;
-		}
-
 		std::string prefix = title + "_";
-		std::string fallback;
-		DIR* d = opendir("/mnt/sandbox");
+		std::string newest;
+		std::string live;
 
-		if (!d)
-			return {};
-
-		struct dirent* ent;
-		while ((ent = readdir(d))) {
-			std::string name = ent->d_name;
+		for (const std::string& name : list_dir(kSandboxDir)) {
 			if (name.compare(0, prefix.size(), prefix) != 0)
 				continue;
-
-			std::string base = "/mnt/sandbox/" + name;
-			std::string eboot = base + "/app0/eboot.bin";
-
-			struct stat st;
-			if (stat(eboot.c_str(), &st) == 0) {
-				closedir(d);
-				return base;
-			}
-
-			if (fallback.empty() && stat(base.c_str(), &st) == 0 &&
-				S_ISDIR(st.st_mode))
-				fallback = base;
+			newest = kSandboxDir + name;
+			if (path_exists(newest + "/app0/eboot.bin"))
+				live = newest;
 		}
-
-		closedir(d);
-		return fallback;
+		return live.empty() ? newest : live;
 	}
 
-	bool mount_system_data(pid_t pid, const std::string& title,
-		std::vector<std::string>& mounts)
+	bool expose_data(Target& target)
 	{
-		std::string root = find_sandbox_root(title, pid);
+		std::string root = find_sandbox_root(target.title);
 		if (root.empty()) {
-			logf("bind: sandbox root for %s not found", title.c_str());
+			logf("data: the sandbox of %s is not there yet", target.title.c_str());
 			return false;
 		}
 
 		std::string mount_point = root + "/data";
+		Elevated elevated;
 
-		Credentials self;
-		bool captured = capture_credentials(getpid(), self);
-
-		uint64_t saved_authid = captured ? self.authid :
-			kernel_get_ucred_authid(getpid());
-
-		int authid_rc = kernel_set_ucred_authid(getpid(), kAuthidSystem);
-		bool elevated = authid_rc == 0 && grant_ucred(getpid());
-
-		if (!elevated) {
-			logf("bind: cannot elevate own privileges (authidrc %d, errno %d)",
-				authid_rc, errno);
+		// Already mounted by nexHEN, etaHEN or an earlier ploader.
+		if (!list_dir(mount_point).empty()) {
+			struct statfs fs;
+			if (statfs(mount_point.c_str(), &fs) == 0 && mount_point == fs.f_mntonname)
+				target.data_mount = mount_point;
+			logf("data: %s is already visible in the game", mount_point.c_str());
+			return true;
 		}
 
 		if (mkdir(mount_point.c_str(), 0777) != 0 && errno != EEXIST) {
-			logf("bind: mkdir %s: %s", mount_point.c_str(), strerror(errno));
-			if (captured)
-				restore_credentials(getpid(), self);
-			else if (saved_authid)
-				kernel_set_ucred_authid(getpid(), saved_authid);
+			logf("data: mkdir %s: %s", mount_point.c_str(), strerror(errno));
 			return false;
 		}
 
-		chmod(mount_point.c_str(), 0777);
-
-		unmount(mount_point.c_str(), MNT_FORCE);
-
-		errno = 0;
-		int rc = mount_nullfs("/data", mount_point.c_str());
-		int mount_errno = errno;
-
-		if (captured)
-			restore_credentials(getpid(), self);
-		else if (saved_authid)
-			kernel_set_ucred_authid(getpid(), saved_authid);
-
-		if (rc != 0) {
-			logf("bind: nmount /data -> %s: %s (errno %d)",
-				mount_point.c_str(), strerror(mount_errno), mount_errno);
-			return false;
+		for (const char* source : kDataDirs) {
+			if (list_dir(source).empty())
+				continue;
+			if (mount_nullfs(source, mount_point.c_str()) == 0) {
+				target.data_mount = mount_point;
+				logf("data: %s is now visible in the game (%s)", source, mount_point.c_str());
+				return true;
+			}
+			logf("data: mount %s on %s: %s", source, mount_point.c_str(), strerror(errno));
 		}
 
-		mounts.push_back(mount_point);
-		logf("bind: /data mounted at %s; the game's own root/sandbox is "
-			"untouched (save stays intact)", mount_point.c_str());
-		return true;
+		rmdir(mount_point.c_str());
+		return false;
 	}
 
-	void release_target_data_mount(Target& target)
+	void release_data(Target& target)
 	{
-		if (target.data_mounts.empty())
+		if (target.data_mount.empty())
 			return;
 
-		for (const std::string& mount : target.data_mounts) {
-			if (unmount(mount.c_str(), MNT_FORCE) == 0) {
-				logf("[%s] unmounted %s", target.title.c_str(), mount.c_str());
-				rmdir(mount.c_str());
+		Elevated elevated;
+		const char* path = target.data_mount.c_str();
+
+		if (unmount(path, 0) == 0 || unmount(path, MNT_FORCE) == 0) {
+			logf("[%s] released %s", target.title.c_str(), path);
+
+			// The system couldn't remove the sandbox when the game closed, because this
+			// was still mounted in it.
+			std::string root = target.data_mount.substr(0, target.data_mount.rfind('/'));
+			if (rmdir(path) == 0 && !process_is_alive(target.pid))
+				rmdir(root.c_str());
+		}
+		else if (errno != EINVAL && errno != ENOENT)
+			logf("[%s] could not release %s: %s", target.title.c_str(), path, strerror(errno));
+		target.data_mount.clear();
+	}
+
+	void widen(const std::string& path, int depth, dev_t device, int& budget)
+	{
+		struct stat st;
+
+		if (budget-- <= 0 || (depth == 0 ? stat(path.c_str(), &st) : lstat(path.c_str(), &st)) != 0)
+			return;
+		if (depth == 0)
+			device = st.st_dev;
+		else if (st.st_dev != device)
+			return;
+
+		if (S_ISREG(st.st_mode)) {
+			// The PS5 doesn't load files without the execute bits.
+			mode_t wanted = is_plugin_file(file_name(path.c_str())) ? 0777 : 0666;
+			if ((st.st_mode & wanted) != wanted)
+				chmod(path.c_str(), (st.st_mode & 07777) | wanted);
+		}
+		else if (S_ISDIR(st.st_mode)) {
+			if ((st.st_mode & 0777) != 0777)
+				chmod(path.c_str(), 0777);
+			if (depth < kMaxDataDepth) {
+				for (const std::string& name : list_dir(path))
+					widen(path + "/" + name, depth + 1, device, budget);
 			}
 		}
-		target.data_mounts.clear();
-		target.data_mounted = false;
 	}
 
-	LoadResult classify_load_result(long result)
+	// The game loses its extra rights after the load, so the plugin's folders have
+	// to be open for everyone.
+	void open_plugin_folders(const std::vector<std::string>& data_paths)
 	{
-		uint32_t code = (uint32_t)result;
+		Elevated elevated;
+		std::set<std::string> done;
+		int budget = 20000;
 
-		if ((int32_t)code > 0)
-			return LoadResult::Confirmed;
+		for (const std::string& path : data_paths) {
+			std::string top = path.substr(0, path.find('/', strlen("/data/")));
 
-		if (code == 0x80020016) {
-			logf("  load refused with %#x (EINVAL): the title is not ready yet",
-				code);
-			return LoadResult::Again;
+			if (!done.insert(top).second)
+				continue;
+			if (path_exists(PLOADER_ROOT + top)) {
+				widen(PLOADER_ROOT + top, 0, 0, budget);
+				logf("data: the plugin may read and write %s", top.c_str());
+			}
+			else {
+				chmod(PLOADER_ROOT "/data", 0777);
+				logf("data: the plugin may create %s", top.c_str());
+			}
+		}
+	}
+
+	// For plugins that build their paths while they run: nothing in the file tells
+	// which folders they need.
+	void open_all_data()
+	{
+		Elevated elevated;
+		long started = now_ms();
+		int budget = kMaxDataEntries;
+
+		for (const char* source : kDataDirs) {
+			if (list_dir(source).empty())
+				continue;
+			widen(source, 0, 0, budget);
+			logf("data: the plugin may read and write everything in %s, %d entries checked in %ld ms", source,
+				kMaxDataEntries - std::max(budget, 0), now_ms() - started);
+			return;
+		}
+	}
+
+	// The PS5 doesn't load files without the execute bits, and some FTP apps don't
+	// set them.
+	void make_loadable(const std::string& path)
+	{
+		struct stat st;
+
+		if (stat(path.c_str(), &st) != 0 || (st.st_mode & 0555) == 0555)
+			return;
+
+		Elevated elevated;
+		if (chmod(path.c_str(), (st.st_mode & 07777) | 0555) != 0)
+			logf("%s has mode %04o and it cannot be changed: %s", path.c_str(),
+				(unsigned)(st.st_mode & 07777), strerror(errno));
+	}
+
+	// Mod menus change the game's code, and sceKernelMprotect only allows that because
+	// kstuff watches the call. Some kstuff builds for 14.xx watch it for PS5 programs
+	// only. PS4 games have a call table of their own, so it can be fixed there.
+	struct CallTable {
+		intptr_t address = 0;
+		int32_t  count = -1;
+		int32_t  getppid_args = -1;
+		int32_t  mprotect_args = -1;
+		uint64_t getppid = 0; // kstuff always watches this one
+		uint64_t mprotect = 0;
+	};
+
+	bool is_kernel_address(uint64_t address)
+	{
+		return address >= 0xffff800000000000ULL;
+	}
+
+	bool read_call_table(pid_t pid, CallTable& out)
+	{
+		intptr_t proc = kernel_get_proc(pid);
+		intptr_t vector = 0;
+
+		auto read = [](intptr_t address, auto& value) {
+			return kernel_copyout(address, &value, sizeof(value)) == 0;
+		};
+
+		if (!proc || !read(proc + kProcCalls, vector) || !is_kernel_address(vector) || !read(vector, out.count) ||
+			out.count < 600 || out.count > 1000 || !read(vector + 8, out.address) || !is_kernel_address(out.address))
+			return false;
+
+		intptr_t first = out.address + SYS_getppid * kCallSize;
+		intptr_t second = out.address + SYS_mprotect * kCallSize;
+
+		return read(first, out.getppid_args) && out.getppid_args == 0 && read(first + 8, out.getppid) &&
+			read(second, out.mprotect_args) && out.mprotect_args == 3 && read(second + 8, out.mprotect) &&
+			is_kernel_address(out.getppid) && is_kernel_address(out.mprotect);
+	}
+
+	int lift_limit(pid_t pid, intptr_t base)
+	{
+		intptr_t entry = base > 0 ? kernel_get_vmem_entry(pid, base) : 0;
+		uint64_t previous_end = 0;
+		int lifted = 0;
+
+		for (int i = 0; entry && i < 16; i++) {
+			uint64_t start = 0;
+			uint64_t end = 0;
+			uint16_t limit = 0;
+
+			if (kernel_copyout(entry + kEntryStart, &start, sizeof(start)) != 0 ||
+				kernel_copyout(entry + kEntryEnd, &end, sizeof(end)) != 0 ||
+				kernel_copyout(entry + kEntryMaxProtection, &limit, sizeof(limit)) != 0 || start >= end ||
+				(previous_end != 0 && start != previous_end))
+				break;
+
+			if ((limit & 7) != 0 && (limit & 7) != 7) {
+				limit |= 7;
+				if (kernel_copyin(&limit, entry + kEntryMaxProtection, sizeof(limit)) == 0)
+					lifted++;
+			}
+			previous_end = end;
+			if (kernel_copyout(entry + kEntryNext, &entry, sizeof(entry)) != 0)
+				break;
+		}
+		return lifted;
+	}
+
+	void allow_code_changes(pid_t pid)
+	{
+		CallTable game;
+		CallTable own;
+
+		if (!g_options.unlock_code || kernel_get_fw_version() < kFirmware14)
+			return;
+
+		if (!read_call_table(pid, game) || !read_call_table(getpid(), own)) {
+			logf("code: the call tables look different here (%d/%d/%d and %d/%d/%d), nothing is changed in them",
+				game.count, game.getppid_args, game.mprotect_args, own.count, own.getppid_args, own.mprotect_args);
+		}
+		else if (game.mprotect == game.getppid) {
+			logf("code: kstuff lets this game change its own code");
+			return;
+		}
+		else if (own.mprotect == own.getppid && own.getppid == game.getppid) {
+			// Same value kstuff wrote for PS5 programs, its handler takes both kinds.
+			intptr_t entry = game.address + SYS_mprotect * kCallSize + 8;
+			if (kernel_copyin(&game.getppid, entry, sizeof(game.getppid)) == 0) {
+				logf("code: kstuff only let PS5 programs change their code, now PS4 games as well");
+				return;
+			}
+			logf("code: cannot switch it on for PS4 games");
+		}
+		else
+			logf("code: kstuff does not let programs change their code");
+
+		int lifted = lift_limit(pid, kernel_dynlib_mapbase_addr(pid, 0));
+		logf("code: lifted the limit of the game's own code by hand (%d parts)", lifted);
+	}
+
+	struct Module {
+		std::string path;
+		uint64_t start = 0;
+		uint64_t end = 0;
+	};
+
+	struct CrashReport {
+		int lines_left = 0;
+		bool ours = false;
+		bool skip_module = false;
+		std::string signal;
+		std::string reason;
+		uint64_t address = 0;
+		uint64_t code = 0;
+		std::vector<Module> modules;
+	};
+
+	struct Watch {
+		pid_t pid = -1;
+		std::string plugin;
+		long started_ms = 0;
+		long closed_ms = 0;
+		long crashed_ms = 0;
+		size_t reports = 0;
+		size_t copied = 0;
+		CrashReport report;
+		CrashReport crash;
+		std::string last_line;
+		int repeats = 0;
+		std::map<int, std::string> threads;
+	};
+
+	Watch g_watch;
+	int g_console_log = -1;
+	std::string g_console_line;
+
+	// There is no call that lists another program's threads, so this reads the kernel's
+	// list. The offsets come from ploader's own thread, whose number and name are known.
+	struct ThreadLayout {
+		int number = -1;
+		int name = -1;
+	};
+
+	const ThreadLayout& thread_layout()
+	{
+		static ThreadLayout layout;
+		static bool tried = false;
+		constexpr const char* kProbe = "ploader-names";
+
+		if (tried)
+			return layout;
+		tried = true;
+
+		long self = 0;
+		char bytes[0x400] = {};
+		intptr_t thread = 0;
+
+		if (syscall(SYS_thr_self, &self) != 0 || syscall(SYS_thr_set_name, self, kProbe) != 0)
+			return layout;
+		thread = (intptr_t)kernel_getlong(kernel_get_proc(getpid()) + kProcThreads);
+		if (!is_kernel_address(thread) || kernel_copyout(thread, bytes, sizeof(bytes)) != 0)
+			return layout;
+
+		for (int i = 0x20; i + 32 < (int)sizeof(bytes); i += 4) {
+			int32_t value = 0;
+			memcpy(&value, bytes + i, sizeof(value));
+			if (layout.number < 0 && value == (int32_t)self)
+				layout.number = i;
+			if (layout.name < 0 && strncmp(bytes + i, kProbe, strlen(kProbe) + 1) == 0)
+				layout.name = i;
+		}
+		return layout;
+	}
+
+	std::map<int, std::string> game_threads(pid_t pid)
+	{
+		std::map<int, std::string> threads;
+		const ThreadLayout& layout = thread_layout();
+		intptr_t proc = kernel_get_proc(pid);
+
+		if (!proc || layout.number < 0 || layout.name < 0)
+			return threads;
+
+		uint64_t thread = kernel_getlong(proc + kProcThreads);
+		for (int i = 0; is_kernel_address(thread) && i < 512; i++) {
+			int32_t number = 0;
+			char name[20] = {};
+
+			// The thread may have ended in the meantime.
+			if ((intptr_t)kernel_getlong(thread + 8) != proc ||
+				kernel_copyout(thread + layout.number, &number, sizeof(number)) != 0 ||
+				kernel_copyout(thread + layout.name, name, sizeof(name) - 1) != 0)
+				break;
+			threads[number] = name;
+			thread = kernel_getlong(thread + kThreadNext);
+		}
+		return threads;
+	}
+
+	std::string value_after(const std::string& line, const char* name)
+	{
+		size_t at = line.find(name);
+		return at == std::string::npos ? std::string() : trim(line.substr(at + strlen(name)));
+	}
+
+	uint64_t hex_after(const std::string& line, const char* name)
+	{
+		std::string value = value_after(line, name);
+		return value.empty() ? 0 : strtoull(value.c_str(), nullptr, 16);
+	}
+
+	std::string without_number(const std::string& line)
+	{
+		size_t start = line[0] == '<' && line.find('>') != std::string::npos ? line.find('>') + 1 : 0;
+		start = line.find_first_not_of(" \t", start);
+		return start == std::string::npos ? std::string() : line.substr(start);
+	}
+
+	bool is_report_line(const std::string& line)
+	{
+		std::string text = without_number(line);
+		return text == "#" || text.compare(0, 2, "# ") == 0;
+	}
+
+	bool read_crash_line(const std::string& line)
+	{
+		CrashReport& report = g_watch.report;
+
+		if (line.find("receives a fatal signal") != std::string::npos) {
+			report = CrashReport();
+			report.lines_left = kCrashReportLines;
+			return true;
+		}
+		if (report.lines_left <= 0)
+			return false;
+		report.lines_left--;
+		if (!is_report_line(line))
+			return false;
+
+		std::string pid = value_after(line, "# proc ID:");
+		if (!pid.empty()) {
+			report.ours = atoi(pid.c_str()) == g_watch.pid;
+			if (report.ours && g_watch.crashed_ms == 0)
+				g_watch.crashed_ms = now_ms();
+		}
+		if (report.signal.empty())
+			report.signal = value_after(line, "# signal:");
+		if (report.reason.empty())
+			report.reason = value_after(line, "# reason:");
+		if (report.address == 0)
+			report.address = hex_after(line, "# fault address:");
+		if (report.code == 0)
+			report.code = hex_after(line, "# rip:");
+
+		bool useful = true;
+		if (line.find("# /") != std::string::npos) {
+			Module module;
+			module.path = value_after(line, "# ");
+			report.skip_module = module.path.find("/common/lib/") != std::string::npos;
+			report.modules.push_back(module);
+			useful = !report.skip_module;
+		}
+		else if (line.find("text:") != std::string::npos && !report.modules.empty()) {
+			Module& module = report.modules.back();
+			if (sscanf(value_after(line, "text:").c_str(), "%lx:%lx", &module.start, &module.end) != 2)
+				module.start = module.end = 0;
+			useful = !report.skip_module;
+		}
+		else if (line.find("fingerprint:") != std::string::npos)
+			useful = false;
+
+		if (report.ours && !report.signal.empty())
+			g_watch.crash = report;
+		return useful;
+	}
+
+	bool is_console_noise(const std::string& line)
+	{
+		static const char* const kNoise[] = {
+			"[PFS]", "[NPTXO]", "[kstuff", "kstuff-", "[SceShell", "[SceLnc", "[Syscore", "[ResArbitrator]", "[CRS",
+			"[AvControl]", "[SceSystemStateMgr]", "[PlayGoCore]", "[RNPS]", "[CloudConnectMgr]", "[AppMgr", "[SceRnps",
+			"[nexHEN", "[libSceSaveData]", "[VnaUI", "[notification]", "[coredump]", "[STORAGE", "[sceProcessStarter]",
+			"[KERNEL]", "[BAPM]", "[dce-", "[mbus]", "[TTS", "[NoticeScreen", "[NPDRM]", "[SYSCTL]", "HID LOG", "#LOGIN",
+			"#PROFILE", "#### GPU", "dipsw(", "dl_get_sdk_version", "SetDeviceIndex", "MSG ", "metadbg_", "mDBG",
+			"@ removeSession", "* updateVibration", "ERROR: sceSbl", "W:/", "W:\\", "[PS]", "ClearSlotInfo", "app_param",
+			"_sdma_", "copyin:", "Terminating pid", "# process pid", "bsize=", "EnableEval", "InitialSize", "SoftLimit",
+			"MaxLimit", "EnableDebugger", "--------", "PPRBUG", "unregistered", "registered.", "+++ num clients",
+			"original_user", "is not approved", "Please report", "getPidWithIndex", "appId(", "ly unregistered", "pid_td",
+			"data", "}",
+		};
+		std::string text = without_number(line);
+
+		if (text.size() < 3 || text.compare(0, 5, "EXEC ") == 0)
+			return true;
+		return std::any_of(std::begin(kNoise), std::end(kNoise), [&](const char* noise) {
+			return text.compare(0, strlen(noise), noise) == 0;
+		});
+	}
+
+	void end_repeats()
+	{
+		if (g_watch.repeats > 0)
+			logf("console: the same %d more time%s", g_watch.repeats, g_watch.repeats == 1 ? "" : "s");
+		g_watch.repeats = 0;
+	}
+
+	void copy_console_line(const std::string& line)
+	{
+		bool in_report = g_watch.report.lines_left > 0;
+		bool useful = read_crash_line(line);
+
+		if (!useful && ((in_report && is_report_line(line)) || is_console_noise(line)))
+			return;
+		if (line == g_watch.last_line) {
+			g_watch.repeats++;
+			return;
+		}
+		if (!useful && g_watch.copied >= kMaxConsoleLog)
+			return;
+		end_repeats();
+		logf("console: %s", line.c_str());
+		g_watch.copied += line.size();
+		g_watch.last_line = line;
+	}
+
+	void copy_console_log(bool discard)
+	{
+		char buffer[4096];
+		ssize_t size;
+
+		while (g_console_log >= 0 && (size = read(g_console_log, buffer, sizeof(buffer))) > 0) {
+			for (ssize_t i = 0; i < size && !discard; i++) {
+				if (buffer[i] != '\n' && buffer[i] != '\r')
+					g_console_line.push_back(buffer[i]);
+				else if (!g_console_line.empty()) {
+					copy_console_line(g_console_line);
+					g_console_line.clear();
+				}
+			}
+		}
+	}
+
+	void watch_stop()
+	{
+		if (g_console_log >= 0)
+			close(g_console_log);
+		g_console_log = -1;
+		g_watch.pid = -1;
+	}
+
+	void watch_start(pid_t pid, const std::string& plugin)
+	{
+		if (!g_options.verbose || !g_options.debug_log)
+			return;
+
+		watch_stop();
+		g_watch = Watch();
+		g_watch.pid = pid;
+		g_watch.plugin = plugin;
+		g_watch.started_ms = now_ms();
+		g_watch.threads = game_threads(pid);
+		g_console_line.clear();
+
+		// Only one program can read it at a time, so a running klog server blocks this.
+		g_console_log = open(kConsoleLogPath, O_RDONLY | O_NONBLOCK);
+		if (g_console_log < 0 && errno != EBUSY) {
+			Elevated elevated;
+			g_console_log = open(kConsoleLogPath, O_RDONLY | O_NONBLOCK);
+		}
+		if (g_console_log < 0)
+			logf("verbose: cannot read %s (errno %d)", kConsoleLogPath, errno);
+		copy_console_log(true);
+		logf("verbose: watching the game, it has %zu threads", g_watch.threads.size());
+	}
+
+	std::string end_text(const GameEnd& end)
+	{
+		if (end.plugin.empty())
+			return end.crash.empty() ? std::string() : "The game crashed: " + end.crash + ".";
+		if (end.fixed_address)
+			return format("The game crashed %ld s after %s went in. %s expects the game at the address a PS4 gives it, "
+				"but on %s the game gets a new one at every start. A longer wait does not help.", end.after_s,
+				end.plugin.c_str(), end.crashed_in.c_str(), firmware_text().c_str());
+
+		std::string crash = end.crash;
+		if (!crash.empty() && !end.crashed_in.empty())
+			crash += " in " + end.crashed_in;
+		return format("The game %s %ld s after %s went in%s.%s", crash.empty() ? "closed" : "crashed", end.after_s,
+			end.plugin.c_str(), crash.empty() ? "" : (": " + crash).c_str(), end.early ? " Try a longer wait." : "");
+	}
+
+	void explain_crash(const CrashReport& crash, GameEnd& end)
+	{
+		end.crash = crash.reason.empty() ? crash.signal : crash.reason;
+		if (end.crash.empty())
+			return;
+
+		for (const Module& module : crash.modules) {
+			if (crash.code >= module.start && crash.code < module.end)
+				end.crashed_in = file_name(module.path.c_str());
+			if (strcmp(file_name(module.path.c_str()), "eboot.bin") == 0 && module.start > (uint64_t)kPs4GameBase * 2) {
+				uint64_t size = module.end - module.start + kGameDataSize;
+				end.fixed_address = crash.address >= (uint64_t)kPs4GameBase && crash.address < kPs4GameBase + size;
+			}
+		}
+		end.fixed_address = end.fixed_address && !end.crashed_in.empty() && end.crashed_in != "eboot.bin";
+	}
+
+	void watch_report(long elapsed)
+	{
+		int added = 0;
+
+		for (const auto& thread : game_threads(g_watch.pid)) {
+			if (g_watch.threads.count(thread.first))
+				continue;
+			logf("verbose: %ld s after %s went in: new thread %d \"%s\"", elapsed / 1000, g_watch.plugin.c_str(),
+				thread.first, thread.second.c_str());
+			added++;
+		}
+		if (added == 0)
+			logf("verbose: %ld s after %s went in: no new threads in the game", elapsed / 1000,
+				g_watch.plugin.c_str());
+	}
+
+	void watch_tick()
+	{
+		if (g_watch.pid < 0)
+			return;
+		copy_console_log(false);
+
+		// The crash report can arrive a little after the game is gone.
+		if (g_watch.closed_ms != 0 || !process_is_alive(g_watch.pid)) {
+			if (g_watch.closed_ms == 0)
+				g_watch.closed_ms = now_ms();
+			if (now_ms() - g_watch.closed_ms < kWatchAfterMs)
+				return;
+
+			end_repeats();
+			explain_crash(g_watch.crash, g_last_end);
+			if (g_watch.crashed_ms != 0)
+				g_last_end.after_s = (g_watch.crashed_ms - g_watch.started_ms + 500) / 1000;
+			logf("verbose: done watching, %s", g_last_end.crash.empty() ? "the console did not report a crash"
+				: end_text(g_last_end).c_str());
+			watch_stop();
+			return;
 		}
 
-		logf("  load refused with %#x: an error from the module loader", code);
-		return LoadResult::Failed;
+		long elapsed = now_ms() - g_watch.started_ms;
+		if (g_watch.reports < std::size(kWatchReportsMs) && elapsed >= kWatchReportsMs[g_watch.reports]) {
+			g_watch.reports++;
+			watch_report(elapsed);
+		}
 	}
 
-	LoadResult poll_load(pid_t pid, intptr_t context_page,
-		const std::string& path)
+	int call_ptrace(int request, pid_t pid, caddr_t addr, int data)
+	{
+		pid_t self = getpid();
+		static int warned = 0;
+
+		uint64_t saved = kernel_get_ucred_authid(self);
+		if (!saved) {
+			if (!warned) {
+				warned = 1;
+				logf("own authid read as 0 (read failed); using debugger identity");
+			}
+			saved = kAuthidDebugger;
+		}
+
+		kernel_set_ucred_authid(self, kAuthidDebugger);
+		int rc = (int)syscall(SYS_ptrace, request, pid, addr, data);
+		int saved_errno = errno;
+		kernel_set_ucred_authid(self, saved);
+		errno = saved_errno;
+		return rc;
+	}
+
+	int wait_for_stop(pid_t pid, int* status, long timeout_ms)
 	{
 		long started = now_ms();
+		useconds_t delay = 100;
 
 		for (;;) {
-			if (!process_is_alive(pid)) {
-				uint32_t handle = 0;
-				if (find_module_handle(pid, path, handle) == 0)
-					return LoadResult::Confirmed;
-				logf("  target died before publishing a result");
-				return LoadResult::Failed;
-			}
-
-			LoadContext context = {};
-			if (remote_read_running(pid, context_page, &context,
-				sizeof(context)) == 0) {
-				if (context.call_result != kPending && context.call_result != 0) {
-					logf("  pthread_create failed in the target with %lld",
-						(long long)context.call_result);
-					return LoadResult::Failed;
-				}
-
-				if (context.result != kPending) {
-					long result = (long)context.result;
-					logf("  load returned %ld (%#x) after %ld ms", result,
-						(unsigned)result, now_ms() - started);
-					return classify_load_result(result);
-				}
-			}
-
-			long elapsed = now_ms() - started;
-			if (elapsed > kLoadWaitMs) {
-				uint32_t handle = 0;
-				if (find_module_handle(pid, path, handle) == 0) {
-					logf("  no result published, but the module is mapped");
-					return LoadResult::Confirmed;
-				}
-				logf("  still starting after %ld ms", elapsed);
-				return LoadResult::Started;
-			}
-
-			usleep(50000);
+			pid_t rc = waitpid(pid, status, WNOHANG);
+			if (rc == pid)
+				return WIFSTOPPED(*status) ? 1 : -1;
+			if (rc < 0 && errno != EINTR)
+				return -1;
+			if (now_ms() - started >= timeout_ms)
+				return 0;
+			usleep(delay);
+			if (delay < 5000)
+				delay *= 2;
 		}
 	}
 
-	int remote_call_main(pid_t pid, intptr_t stub, intptr_t path, long timeout_ms,
-		long& result)
+	struct Session {
+		pid_t pid = -1;
+		pid_t reporter = -1;
+	};
+
+	int signal_to_pass(int status)
 	{
-		struct reg saved;
-		if (call_ptrace(PT_GETREGS, pid, (caddr_t)&saved, 0) != 0)
-			return -1;
+		int signal = WSTOPSIG(status);
+		return signal == SIGTRAP || signal == SIGSTOP ? 0 : signal;
+	}
 
-		struct reg live = saved;
-		live.r_rip = (uint64_t)stub;
-		live.r_rdi = (uint64_t)path;
+	// Doesn't give up early: a game that is still attached when ploader leaves stays
+	// frozen.
+	int remote_detach(Session& session)
+	{
+		long started = now_ms();
+		int signal = 0;
 
-		if (call_ptrace(PT_SETREGS, pid, (caddr_t)&live, 0) != 0)
-			return -1;
+		while (call_ptrace(PT_DETACH, session.pid, nullptr, signal) != 0) {
+			if (errno == ESRCH || !process_is_alive(session.pid))
+				return -1;
+			if (now_ms() - started > kStopWaitMs) {
+				logf("detach: PT_DETACH failed (errno %d): the game may be left paused", errno);
+				return -1;
+			}
 
-		logf("  main: hijacking rip=%#llx with rdi=%#llx",
-			(unsigned long long)saved.r_rip, (unsigned long long)path);
-
-		if (call_ptrace(PT_CONTINUE, pid, (caddr_t)1, 0) != 0) {
-			call_ptrace(PT_SETREGS, pid, (caddr_t)&saved, 0);
-			return -1;
+			int status = 0;
+			if (waitpid(session.pid, &status, WNOHANG) == session.pid && WIFSTOPPED(status))
+				signal = signal_to_pass(status);
+			else
+				usleep(5000);
 		}
-
-		int status = 0;
-		int stopped = wait_for_stop(pid, &status, (int)timeout_ms);
-		if (stopped <= 0 || !WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP) {
-			logf("  main: no SIGTRAP within %ld ms (wait=%d status=%#x)",
-				timeout_ms, stopped, status);
-			call_ptrace(PT_SETREGS, pid, (caddr_t)&saved, 0);
-			return -1;
-		}
-
-		struct reg done;
-		if (call_ptrace(PT_GETREGS, pid, (caddr_t)&done, 0) != 0) {
-			call_ptrace(PT_SETREGS, pid, (caddr_t)&saved, 0);
-			return -1;
-		}
-
-		result = (long)done.r_rax;
-		call_ptrace(PT_SETREGS, pid, (caddr_t)&saved, 0);
 		return 0;
 	}
 
-	LoadResult load_plugin_main(pid_t pid, const std::string& path)
+	bool remote_attach(pid_t pid, Session& session)
 	{
-		logf("load %s into pid %d (main thread)", path.c_str(), pid);
+		session = Session();
+		session.pid = pid;
 
-		intptr_t load_fn = remote_resolve_nid(pid, kNidLoadStartModule);
-		if (!load_fn) {
-			logf("  the title's loader is not up yet (load=0)");
-			return LoadResult::Again;
+		if (call_ptrace(PT_ATTACH, pid, nullptr, 0) != 0) {
+			logf("attach: refused (errno %d)", errno);
+			return false;
 		}
 
-		if (remote_attach(pid) != 0) {
-			logf("  the title would not be paused at this instant");
-			return LoadResult::Again;
+		// Another signal can be reported first. The SIGSTOP of the attach has to be
+		// waited for, left behind it would freeze the game later.
+		for (;;) {
+			int status = 0;
+			int stopped = wait_for_stop(pid, &status, kStopWaitMs);
+
+			if (stopped <= 0) {
+				logf("attach: the game did not stop (wait=%d status=%#x)", stopped, status);
+				if (stopped == 0)
+					remote_detach(session);
+				return false;
+			}
+			if (WSTOPSIG(status) == SIGSTOP)
+				break;
+			call_ptrace(PT_CONTINUE, pid, (caddr_t)1, signal_to_pass(status));
 		}
 
-		intptr_t region = (intptr_t)remote_syscall(pid, SYS_mmap, 0, kRegionSize,
-			PROT_READ | PROT_WRITE,
-			MAP_PRIVATE | MAP_ANONYMOUS,
-			-1, 0);
-		if (!valid_mapping(region, true)) {
-			logf("  remote mmap returned %#lx", (unsigned long)region);
-			remote_detach(pid);
-			return LoadResult::Failed;
+		struct ptrace_lwpinfo info = {};
+		if (call_ptrace(PT_LWPINFO, pid, (caddr_t)&info, sizeof(info)) != 0) {
+			logf("attach: no thread information (errno %d)", errno);
+			remote_detach(session);
+			return false;
 		}
-
-		intptr_t stub = region + kRegionStub;
-		intptr_t path_addr = region + kRegionContext + kModulePathOffset;
-
-		uint8_t code[sizeof(kMainCallStub)];
-		uint64_t value = (uint64_t)load_fn;
-
-		memcpy(code, kMainCallStub, sizeof(code));
-		memcpy(code + kMainCallFnOffset, &value, sizeof(value));
-
-		bool written = remote_write(pid, code, stub, sizeof(code)) == 0 &&
-			remote_write(pid, path.c_str(), path_addr,
-				path.size() + 1) == 0;
-		if (!written) {
-			logf("  writing the main-call stub failed");
-			remote_syscall(pid, SYS_munmap, (uint64_t)region, kRegionSize, 0, 0, 0, 0);
-			remote_detach(pid);
-			return LoadResult::Failed;
-		}
-
-		if (kernel_mprotect(pid, region, kRegionBlock,
-			PROT_READ | PROT_EXEC) != 0) {
-			logf("  mprotect on the main-call stub failed");
-			remote_syscall(pid, SYS_munmap, (uint64_t)region, kRegionSize, 0, 0, 0, 0);
-			remote_detach(pid);
-			return LoadResult::Failed;
-		}
-
-		long result = 0;
-		if (remote_call_main(pid, stub, path_addr, kMainLoadWaitMs, result) != 0) {
-			logf("  the main-thread load did not return");
-			remote_syscall(pid, SYS_munmap, (uint64_t)region, kRegionSize, 0, 0, 0, 0);
-			remote_detach(pid);
-			return LoadResult::Started;
-		}
-
-		logf("  load returned %ld (%#x) on the main thread", result,
-			(unsigned)result);
-
-		remote_syscall(pid, SYS_munmap, (uint64_t)region, kRegionSize, 0, 0, 0, 0);
-		remote_detach(pid);
-
-		return classify_load_result(result);
+		session.reporter = info.pl_lwpid;
+		return true;
 	}
 
-	LoadResult load_plugin(pid_t pid, const std::string& path, bool main_thread)
+	pid_t main_thread_of(const Session& session)
 	{
-		if (main_thread)
-			return load_plugin_main(pid, path);
+		lwpid_t first = 0;
+		return call_ptrace(PT_GETLWPLIST, session.pid, (caddr_t)&first, 1) == 1 && first > 0
+			? first : session.reporter;
+	}
 
-		logf("load %s into pid %d (remote thread)", path.c_str(), pid);
+	int remote_write(pid_t pid, const void* src, intptr_t dst, size_t len)
+	{
+		struct ptrace_io_desc io = {};
+		io.piod_op = PIOD_WRITE_D;
+		io.piod_offs = (void*)dst;
+		io.piod_addr = (void*)src;
+		io.piod_len = len;
+		return call_ptrace(PT_IO, pid, (caddr_t)&io, 0) == 0 && io.piod_len == len ? 0 : -1;
+	}
 
-		intptr_t load_fn = 0;
-		intptr_t pthread_fn = 0;
-		if (!loader_is_up(pid, load_fn, pthread_fn)) {
-			logf("  the title's loader is not up yet (load=%#lx pthread=%#lx)",
-				(unsigned long)load_fn, (unsigned long)pthread_fn);
-			return LoadResult::Again;
+	int remote_read_running(pid_t pid, intptr_t src, void* dst, size_t len)
+	{
+		uint8_t* out = (uint8_t*)dst;
+		size_t done = 0;
+
+		memset(dst, 0, len);
+
+		while (done < len) {
+			intptr_t paddr = 0;
+			size_t chunk = 0;
+
+			if (kernel_proc_getpaddr(pid, src + (intptr_t)done, &paddr, &chunk) != 0)
+				break;
+			if (chunk > len - done)
+				chunk = len - done;
+			if (chunk == 0)
+				break;
+			if (kernel_copyout(KERNEL_ADDRESS_DMAP_BASE + paddr, out + done,
+				chunk) != 0)
+				break;
+
+			done += chunk;
 		}
 
-		if (remote_attach(pid) != 0) {
-			logf("  the title would not be paused at this instant");
-			return LoadResult::Again;
+		return done == len ? 0 : kernel_proc_copyout(pid, src, dst, len);
+	}
+
+	intptr_t remote_resolve_nid(pid_t pid, const char* nid)
+	{
+		intptr_t addr = kernel_dynlib_resolve(pid, 0x1, nid);
+		return addr ? addr : kernel_dynlib_resolve(pid, 0x2001, nid);
+	}
+
+	intptr_t remote_resolve(pid_t pid, const char* symbol)
+	{
+		intptr_t addr = kernel_dynlib_dlsym(pid, 0x1, symbol);
+		return addr ? addr : kernel_dynlib_dlsym(pid, 0x2001, symbol);
+	}
+
+	intptr_t find_syscall_gadget(pid_t pid)
+	{
+		uint8_t code[24];
+		intptr_t addr = remote_resolve_nid(pid, kNidGetpid);
+
+		if (!addr || remote_read_running(pid, addr, code, sizeof(code)) != 0)
+			return addr ? addr + 0xa : 0;
+
+		for (size_t i = 0; i + 1 < sizeof(code); i++) {
+			if (code[i] == 0x0f && code[i + 1] == 0x05)
+				return addr + (intptr_t)i;
+		}
+		logf("no system call instruction in getpid");
+		return 0;
+	}
+
+	// pending: the kernel still has to write the result into the registers, so they
+	// can't be changed yet.
+	int current_syscall(pid_t pid, const struct reg& regs, bool& pending)
+	{
+		uint8_t code[14];
+		int32_t number = -1;
+
+		pending = false;
+		if (remote_read_running(pid, (intptr_t)regs.r_rip - 12, code, sizeof(code)) != 0)
+			return -1;
+
+		for (size_t at : { 0, 2 }) {
+			if (memcmp(code + at, "\x48\xc7\xc0", 3) != 0 ||
+				memcmp(code + at + 7, "\x49\x89\xca\x0f\x05", 5) != 0)
+				continue;
+
+			memcpy(&number, code + at + 3, sizeof(number));
+			pending = at == 0 && (int64_t)regs.r_rax == number;
+			return number;
+		}
+		return -1;
+	}
+
+	// Loading a module takes locks inside the system libraries. If the main thread is
+	// paused while it holds one of them, the load can hang.
+	bool is_quiet_moment(pid_t pid, const struct reg& regs)
+	{
+		uint32_t handle = 1;
+		bool pending = false;
+		int number = current_syscall(pid, regs, pending);
+
+		if (number >= 0)
+			return number != SYS_mmap && number != SYS_munmap && number != SYS_mprotect &&
+				(number < kFirstModuleSyscall || number > kLastModuleSyscall);
+		return kernel_dynlib_find_handle(pid, (intptr_t)regs.r_rip, &handle) == 0 && handle == 0;
+	}
+
+	long remote_syscall(Session& session, const struct reg& saved, intptr_t gadget, int sysno,
+		uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5, uint64_t arg6)
+	{
+		struct reg live = saved;
+		live.r_rip = gadget;
+		live.r_rsp = (saved.r_rsp & ~(uint64_t)0xf) - 0x108;
+		live.r_rax = (uint64_t)sysno;
+		live.r_rdi = arg1;
+		live.r_rsi = arg2;
+		live.r_rdx = arg3;
+		live.r_r10 = arg4;
+		live.r_r8 = arg5;
+		live.r_r9 = arg6;
+
+		const uint64_t entry_rsp = live.r_rsp;
+		int signal = 0;
+		long result = -1;
+
+		if (call_ptrace(PT_SETREGS, session.reporter, (caddr_t)&live, 0) != 0)
+			return -1;
+
+		for (int stop = 0; stop < 4096; stop++) {
+			int status = 0;
+			int rc = signal
+				? call_ptrace(PT_CONTINUE, session.pid, (caddr_t)1, signal)
+				: call_ptrace(PT_STEP, session.reporter, (caddr_t)1, 0);
+
+			if (rc != 0 || wait_for_stop(session.pid, &status, kStopWaitMs) <= 0)
+				break;
+
+			// Another signal came first. The step still has to be waited for, left behind
+			// it would kill the game.
+			signal = signal_to_pass(status);
+			if (signal)
+				continue;
+
+			if (call_ptrace(PT_GETREGS, session.reporter, (caddr_t)&live, 0) != 0)
+				break;
+			if ((uint64_t)live.r_rsp > entry_rsp) {
+				result = (long)live.r_rax;
+				break;
+			}
 		}
 
-		intptr_t region = remote_new_region(pid);
-		if (!region)
-			return LoadResult::Failed;
-
-		intptr_t context_page = region + kRegionContext;
-
-		LoadContext context = {};
-		context.load_start_module = (uint64_t)load_fn;
-		context.module_path = (uint64_t)(context_page + kModulePathOffset);
-		context.result = kPending;
-		context.call_result = kPending;
-
-		bool written = remote_write(pid, &context, context_page, sizeof(context)) == 0 &&
-			remote_write(pid, path.c_str(),
-				(intptr_t)context.module_path,
-				path.size() + 1) == 0 &&
-			remote_write(pid, kLoadThreadStub, region,
-				sizeof(kLoadThreadStub)) == 0;
-
-		if (!written) {
-			logf("  writing the load context failed");
-			remote_release_region(pid, region);
-			return LoadResult::Failed;
-		}
-
-		RemoteCall call = {};
-		call.stub = region + kRegionStub;
-		call.stack_top = region + kRegionStackTop;
-		call.function = pthread_fn;
-		call.result_slot = context_page + offsetof(LoadContext, call_result);
-		call.args[0] = (uint64_t)(region + kRegionThread);
-		call.args[1] = 0;
-		call.args[2] = (uint64_t)region;
-		call.args[3] = (uint64_t)context_page;
-
-		logf("  region %#lx, context %#lx, path \"%s\"",
-			(unsigned long)region, (unsigned long)context_page, path.c_str());
-
-		if (remote_start_call(pid, call) != 0) {
-			logf("  arming the loader thread failed");
-			remote_release_region(pid, region);
-			return LoadResult::Failed;
-		}
-
-		remote_detach(pid);
-		logf("  loader thread armed; the title runs while the plugin starts");
-
-		LoadResult result = poll_load(pid, context_page, path);
-
-		uint32_t handle = 0;
-		if (result == LoadResult::Confirmed &&
-			find_module_handle(pid, path, handle) == 0) {
-			logf("  module check: handle %u, mapbase=%#lx entry=%#lx init=%#lx "
-				"fini=%#lx", handle,
-				(unsigned long)kernel_dynlib_mapbase_addr(pid, handle),
-				(unsigned long)kernel_dynlib_entry_addr(pid, handle),
-				(unsigned long)kernel_dynlib_init_addr(pid, handle),
-				(unsigned long)kernel_dynlib_fini_addr(pid, handle));
-		}
-		else if (result == LoadResult::Confirmed)
-			logf("  the load reported a handle but the module table does not list it");
-
+		call_ptrace(PT_SETREGS, session.reporter, (caddr_t)&saved, 0);
 		return result;
+	}
+
+	// 0: not possible right now, -1: the game refused.
+	intptr_t map_region(Session& session, intptr_t gadget)
+	{
+		struct reg regs;
+		bool pending = false;
+
+		if (call_ptrace(PT_GETREGS, session.reporter, (caddr_t)&regs, 0) != 0)
+			return 0;
+		current_syscall(session.pid, regs, pending);
+		if (pending)
+			return 0;
+
+		intptr_t region = (intptr_t)remote_syscall(session, regs, gadget, SYS_mmap, 0, kRegionSize,
+			PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, (uint64_t)-1, 0);
+
+		if (region >= 0x10000 && (region & 0xfff) == 0)
+			return region;
+		logf("remote mmap returned %#lx", (unsigned long)region);
+		return -1;
+	}
+
+	// kernel_mprotect changes the whole mapping, so code and data have to share one.
+	// Both pages are written first, otherwise they don't exist yet when it's called.
+	bool place_stub(pid_t pid, pid_t thread, struct reg regs, intptr_t region, LoadContext& context)
+	{
+		context.resume = (uint64_t)regs.r_rip;
+		context.magic = kContextMagic;
+		regs.r_rip = region + (intptr_t)stub_entry_offset();
+
+		return remote_write(pid, ploader_stub, region, stub_size()) == 0 &&
+			remote_write(pid, &context, region + (intptr_t)kContextOffset, sizeof(context)) == 0 &&
+			kernel_mprotect(pid, region, kRegionSize, PROT_READ | PROT_WRITE | PROT_EXEC) == 0 &&
+			call_ptrace(PT_SETREGS, thread, (caddr_t)&regs, 0) == 0;
+	}
+
+	intptr_t arm_stub(pid_t pid, LoadContext context, bool& gone)
+	{
+		intptr_t gadget = find_syscall_gadget(pid);
+		intptr_t region = 0;
+		struct reg regs = {};
+		pid_t thread = -1;
+		bool armed = false;
+
+		for (int attempt = 0; gadget && !armed && attempt < kAttachAttempts; attempt++) {
+			Session session;
+
+			if (attempt > 0)
+				idle(kRetryMs);
+			if (!process_is_alive(pid)) {
+				gone = true;
+				return 0;
+			}
+			if (!remote_attach(pid, session))
+				return 0;
+
+			if (!region)
+				region = map_region(session, gadget);
+			if (region > 0) {
+				// All threads ran during that call, so the main thread has moved since
+				// the attach.
+				thread = main_thread_of(session);
+				if (call_ptrace(PT_GETREGS, thread, (caddr_t)&regs, 0) == 0 &&
+					(attempt >= kQuietAttempts || is_quiet_moment(pid, regs)))
+					armed = place_stub(pid, thread, regs, region, context);
+			}
+
+			remote_detach(session);
+			if (region < 0)
+				return 0;
+		}
+		if (!armed) {
+			logf("the main thread could not be borrowed (errno %d)", errno);
+			return 0;
+		}
+
+		logf("main thread %d borrowed at rip=%#lx rsp=%#lx, stub at %#lx", (int)thread,
+			(unsigned long)regs.r_rip, (unsigned long)regs.r_rsp, (unsigned long)region);
+		return region;
+	}
+
+	bool follow_stub(pid_t pid, intptr_t region, LoadContext& context, bool& finished)
+	{
+		long started = now_ms();
+		uint32_t state = kStateArmed;
+
+		finished = false;
+		for (;;) {
+			LoadContext seen = {};
+
+			if (remote_read_running(pid, region + (intptr_t)kContextOffset, &seen, sizeof(seen)) == 0 &&
+				seen.magic == kContextMagic) {
+				context = seen;
+
+				if (context.state != state) {
+					state = context.state;
+					logf("stub: %s after %ld ms",
+						state == kStateLoading ? "loading the module" :
+						state == kStateEntry ? "in plugin_load" : "done", now_ms() - started);
+				}
+
+				bool no_thread = (context.flags & kFlagNewThread) && context.create_result != 0 &&
+					context.create_result != INT64_MIN;
+				if (state == kStateDone || no_thread) {
+					finished = true;
+					return true;
+				}
+			}
+
+			watch_tick();
+			if (!process_is_alive(pid))
+				return false;
+
+			long elapsed = now_ms() - started;
+			if (elapsed > (state == kStateArmed ? kArmWaitMs : kLoadWaitMs) || g_stop)
+				return true;
+			idle(25);
+		}
+	}
+
+	LoadReport load_plugin(pid_t pid, const ResolvedPlugin& plugin)
+	{
+		LoadReport report;
+		LoadContext context = {};
+		const char* name = file_name(plugin.path.c_str());
+
+		logf("load %s into pid %d (%s)", plugin.path.c_str(), pid,
+			plugin.main_thread ? "main thread" : "new thread");
+
+		context.load_start_module = remote_resolve_nid(pid, kNidLoadStartModule);
+		context.pthread_create = remote_resolve_nid(pid, kNidPthreadCreate);
+		if (!context.load_start_module || !context.pthread_create) {
+			report.result = LoadResult::Again;
+			report.note = "the game is not ready";
+			return report;
+		}
+
+		if (plugin.call_entry)
+			context.find_symbol = remote_resolve(pid, "sceKernelDlsym");
+		if (!plugin.main_thread) {
+			context.flags = kFlagNewThread;
+			context.create_result = INT64_MIN;
+			context.stack_size = kThreadStackSize;
+			context.attr_init = remote_resolve(pid, "pthread_attr_init");
+			context.attr_setstacksize = remote_resolve(pid, "pthread_attr_setstacksize");
+			if (!context.attr_setstacksize)
+				context.attr_init = 0;
+		}
+		strlcpy(context.symbol, "plugin_load", sizeof(context.symbol));
+		strlcpy(context.path, plugin.path.c_str() + strlen(PLOADER_ROOT), sizeof(context.path));
+
+		bool gone = false;
+		intptr_t region = arm_stub(pid, context, gone);
+		if (!region) {
+			report.result = gone ? LoadResult::Failed : LoadResult::Again;
+			report.note = gone ? "the game closed" : "the game could not be paused";
+			return report;
+		}
+
+		bool finished = false;
+		if (!follow_stub(pid, region, context, finished)) {
+			report.note = "the game closed while the plugin was starting";
+			return report;
+		}
+
+		if (finished && context.state != kStateDone) {
+			logf("pthread_create failed with %lld", (long long)context.create_result);
+			report.note = "the game could not start a new thread";
+			return report;
+		}
+
+		report.handle = context.result;
+		if (!finished) {
+			report.result = LoadResult::Started;
+			report.note = context.state == kStateArmed ? "waiting for the game's main thread" : "still starting";
+			report.entry_called = context.state == kStateEntry;
+			return report;
+		}
+
+		if ((int32_t)context.result <= 0) {
+			report.error = (uint32_t)context.result;
+			report.result = report.error == kErrorNotReady ? LoadResult::Again : LoadResult::Refused;
+			report.note = format("%s (%#x)", explain_load_error(report.error), report.error);
+			return report;
+		}
+
+		report.result = LoadResult::Loaded;
+		report.entry_called = context.entry != 0;
+		report.entry_result = context.entry_result;
+
+		// sceKernelDlsym doesn't always find it, the kernel's module table can.
+		intptr_t entry = plugin.call_entry && !report.entry_called
+			? kernel_dynlib_dlsym(pid, (uint32_t)context.result, "plugin_load") : 0;
+
+		if (entry > 0) {
+			logf("plugin_load found by the kernel only, at %#lx", (unsigned long)entry);
+			context.load_start_module = 0;
+			context.find_symbol = 0;
+			context.entry = (uint64_t)entry;
+			context.state = kStateArmed;
+			if (!plugin.main_thread)
+				context.create_result = INT64_MIN;
+
+			region = arm_stub(pid, context, gone);
+			if (region && follow_stub(pid, region, context, finished)) {
+				report.entry_called = true;
+				report.entry_result = context.entry_result;
+				if (!finished)
+					report.result = LoadResult::Started;
+			}
+			else
+				logf("plugin_load of %s could not be called", name);
+		}
+
+		logf("%s: handle %lld at %#lx, plugin_load %s", name, (long long)report.handle,
+			(unsigned long)kernel_dynlib_mapbase_addr(pid, (uint32_t)report.handle),
+			report.entry_called ? format("returned %lld", (long long)report.entry_result).c_str() : "not exported");
+		return report;
 	}
 
 	Target* find_target(pid_t pid)
@@ -2076,462 +2809,340 @@ namespace {
 		return nullptr;
 	}
 
-	void seen_insert(std::unordered_set<pid_t>& seen, pid_t pid)
-	{
-		if ((int)seen.size() >= kMaxSeenPids)
-			seen.erase(seen.begin());
-		seen.insert(pid);
-	}
-
 	void add_target(pid_t pid, const std::string& title)
 	{
-		if ((int)g_targets.size() >= kMaxTrackedTargets)
-			return;
-
 		Target target;
 		target.pid = pid;
 		target.title = title;
 		target.detected_ms = now_ms();
-		target.next_at_ms = 0;
-		target.state.assign(collect_plugins(title).size(), kStatePending);
+		target.version = game_version(title);
 		g_targets.push_back(target);
+		g_deps.clear();
 
-		logf("[%s] pid %d detected at +%ld ms (process \"%s\", main=%#lx)",
-			title.c_str(), pid, target.detected_ms - g_log_start_ms,
-			process_name(pid).c_str(),
-			(unsigned long)kernel_dynlib_mapbase_addr(pid, 0));
-		if (g_options.debug_log)
-			notify("[%s] detected", title.c_str());
+		logf("[%s] pid %d found, game version %s", title.c_str(), pid,
+			target.version.empty() ? "unknown" : target.version.c_str());
+	}
+
+	GameEnd describe_end(const Target& target)
+	{
+		GameEnd end;
+		long at = 0;
+
+		for (const auto& entry : target.progress) {
+			bool went_in = entry.second.state == kLoaded || entry.second.state == kStarted || entry.second.took_game_down;
+
+			if (went_in && entry.second.finished_ms >= at) {
+				end.plugin = file_name(entry.first.c_str());
+				at = entry.second.finished_ms;
+			}
+		}
+		end.after_s = (now_ms() - at + 500) / 1000;
+		end.early = now_ms() - at < kSoonMs && at - target.ready_ms < kShortWaitMs;
+		return end;
 	}
 
 	void drop_dead_targets()
 	{
-		g_targets.erase(std::remove_if(g_targets.begin(), g_targets.end(),
-			[](Target& target) {
-				bool alive = process_is_alive(target.pid);
-				if (!alive) {
-					logf("[%s] pid %d is gone",
-						target.title.c_str(),
-						target.pid);
-					release_target_data_mount(target);
-				}
-				return !alive;
-			}),
-			g_targets.end());
-	}
-
-	pid_t find_app_pid(int app_id)
-	{
-		for (pid_t pid : collect_process_ids()) {
-			AppInfo info = {};
-			if (sceKernelGetAppInfo(pid, &info) == 0 && (int)info.app_id == app_id)
-				return pid;
-		}
-		return -1;
-	}
-
-	using get_running_big_app_fn = int (*)();
-	using get_app_title_id_fn = int (*)(int, char*);
-
-	auto& resolve_system_service()
-	{
-		struct Service {
-			get_running_big_app_fn running_big_app = nullptr;
-			get_app_title_id_fn app_title_id = nullptr;
-		};
-
-		static Service service = [] {
-			Service resolved;
-
-			void* handle = dlopen("libSceSystemService.sprx", RTLD_LAZY);
-			if (!handle)
-				return resolved;
-
-			resolved.running_big_app = (get_running_big_app_fn)dlsym(handle, "sceSystemServiceGetAppIdOfRunningBigApp");
-			resolved.app_title_id = (get_app_title_id_fn)dlsym(handle, "sceSystemServiceGetAppTitleId");
-
-			logf("system service: running_app=%p title_id=%p",
-				(void*)resolved.running_big_app,
-				(void*)resolved.app_title_id);
-			return resolved;
-			}();
-
-		return service;
-	}
-
-	void detect_targets(std::unordered_set<pid_t>& seen)
-	{
-		auto& service = resolve_system_service();
-
-		if (service.running_big_app && service.app_title_id) {
-			int app_id = service.running_big_app();
-			if (app_id >= 0) {
-				char title[32] = {};
-				if (service.app_title_id(app_id, title) == 0 && title[0]) {
-					pid_t pid = find_app_pid(app_id);
-					if (pid > 1 && !find_target(pid) && !seen.count(pid)) {
-						if (!collect_plugins(title).empty())
-							add_target(pid, title);
-						else
-							seen_insert(seen, pid);
-					}
-					return;
-				}
-			}
-		}
-
-		for (pid_t pid : collect_process_ids()) {
-			if (seen.count(pid) || find_target(pid))
-				continue;
-
-			std::string title;
-			if (read_app_title_id(pid, title) != 0)
-				continue;
-
-			if (collect_plugins(title).empty()) {
-				seen_insert(seen, pid);
+		for (size_t i = 0; i < g_targets.size();) {
+			if (process_is_alive(g_targets[i].pid)) {
+				i++;
 				continue;
 			}
 
-			add_target(pid, title);
+			g_last_end = describe_end(g_targets[i]);
+			logf("[%s] pid %d closed. %s", g_targets[i].title.c_str(), g_targets[i].pid, end_text(g_last_end).c_str());
+			release_data(g_targets[i]);
+			g_targets.erase(g_targets.begin() + i);
 		}
-	}
 
-	struct TargetStats {
-		int pending;
-		int loaded;
-		int failed;
-	};
-
-	TargetStats target_stats(const Target& target)
-	{
-		TargetStats stats = { -1, 0, 0 };
-
-		for (size_t i = 0; i < target.state.size(); i++) {
-			if (target.state[i] == kStatePending) {
-				if (stats.pending < 0)
-					stats.pending = (int)i;
-			}
-			else if (target.state[i] == kLoaded)
-				stats.loaded++;
+		for (auto it = g_ignored.begin(); it != g_ignored.end();) {
+			if (process_is_alive(*it))
+				++it;
 			else
-				stats.failed++;
+				it = g_ignored.erase(it);
 		}
-
-		return stats;
 	}
 
-	void heartbeat()
+	void detect_targets()
 	{
+		for (pid_t pid : find_game_processes()) {
+			if (g_ignored.count(pid) || find_target(pid))
+				continue;
+
+			std::string title = read_app_title_id(pid);
+			if (title.empty())
+				continue;
+
+			if (is_game_title(title))
+				add_target(pid, title);
+			else
+				g_ignored.insert(pid);
+		}
+	}
+
+	bool image_is_ready(Target& target)
+	{
+		if (target.ready_ms >= 0)
+			return true;
+		if (!target_is_ready(target.pid) || !remote_resolve_nid(target.pid, kNidLoadStartModule))
+			return false;
+
+		target.ready_ms = now_ms();
+		intptr_t base = kernel_dynlib_mapbase_addr(target.pid, 0);
+		logf("[%s] ready %ld ms after it was found: the delays start now. The game is at %#lx%s", target.title.c_str(),
+			target.ready_ms - target.detected_ms, (unsigned long)base,
+			base == kPs4GameBase ? "" : ", a PS4 would have it at 0x400000");
+		return true;
+	}
+
+	bool dependencies_ready(const Target& target, const ResolvedPlugin& plugin, Progress& progress)
+	{
+		std::vector<std::string> missing = missing_dependencies(target.pid, plugin.path);
+		const char* name = file_name(plugin.path.c_str());
 		long now = now_ms();
-		if (now < g_next_heartbeat_ms)
+
+		if (missing.empty()) {
+			progress.missing.clear();
+			return true;
+		}
+
+		if (progress.missing.empty())
+			progress.dep_since_ms = now;
+		if (progress.missing != missing) {
+			progress.missing = missing;
+			logf("[%s] %s: waiting for %s", target.title.c_str(), name, join_names(missing).c_str());
+		}
+		if (now - progress.dep_since_ms < kDepWaitMs)
+			return false;
+
+		if (!progress.dep_gave_up) {
+			progress.dep_gave_up = true;
+			logf("[%s] %s: going ahead without %s", target.title.c_str(), name, join_names(missing).c_str());
+		}
+		return true;
+	}
+
+	bool visible_in_game(const Target& target, const std::string& path)
+	{
+		std::string root = find_sandbox_root(target.title);
+		return !root.empty() && path_exists(root + (path.c_str() + strlen(PLOADER_ROOT)));
+	}
+
+	void finish_plugin(const Target& target, const ResolvedPlugin& plugin, Progress& progress,
+		PluginState state, const std::string& note)
+	{
+		progress.state = state;
+		progress.note = note;
+		progress.finished_ms = now_ms();
+		notify("%s: %s", file_name(plugin.path.c_str()), note.c_str());
+		logf("[%s] %s -> %s", target.title.c_str(), plugin.path.c_str(), note.c_str());
+	}
+
+	void try_plugin(Target& target, const ResolvedPlugin& plugin, Progress& progress)
+	{
+		if (plugin_is_loaded(target.pid, plugin.path)) {
+			finish_plugin(target, plugin, progress, kLoaded, "already loaded");
 			return;
+		}
 
-		g_next_heartbeat_ms = now + 1000;
+		if (!path_exists(plugin.path)) {
+			finish_plugin(target, plugin, progress, kFailed, "file not found");
+			return;
+		}
+		if (!dependencies_ready(target, plugin, progress)) {
+			progress.next_at_ms = now_ms() + kDepRetryMs;
+			return;
+		}
 
-		for (const Target& target : g_targets) {
-			std::vector<ResolvedPlugin> plugins = collect_plugins(target.title);
-			int pending = target_stats(target).pending;
-			std::string next = "none";
+		FileCheck check = check_plugin_file(plugin.path, target.title);
+		if (progress.attempts == 0 && progress.not_ready == 0) {
+			if (!check.problem.empty())
+				logf("[%s] %s: %s, trying anyway", target.title.c_str(), plugin.path.c_str(), check.problem.c_str());
+			if (check.data_paths.empty())
+				logf("[%s] %s names nothing in /data", target.title.c_str(), plugin.path.c_str());
+			for (const std::string& path : check.data_paths)
+				logf("[%s] %s names %s%s", target.title.c_str(), file_name(plugin.path.c_str()), path.c_str(),
+					path_exists(PLOADER_ROOT + path) ? "" : " (not there)");
+			progress.absent = absent_folders(check.data_paths);
+			progress.parts = named_parts(check.data_paths, plugin.path);
+			make_loadable(plugin.path);
+		}
 
-			if (pending >= 0 && pending < (int)plugins.size()) {
-				next = format("%s (%+ld ms, %s)",
-					file_name(plugins[pending].path.c_str()),
-					target.next_at_ms - now,
-					dependencies_text(target.pid,
-						plugins[pending].path).c_str());
-			}
+		// Has to happen before the load, plugins look for their files right away.
+		if (plugin.full_data && !progress.data_opened) {
+			open_all_data();
+			progress.data_opened = true;
+		}
+		else if (!plugin.full_data && progress.attempts == 0 && progress.not_ready == 0)
+			open_plugin_folders(check.data_paths);
 
-			logf("heartbeat: [%s] pid %d up +%ld ms, ready=%d, main=%#lx, "
-				"next=%s", target.title.c_str(), target.pid,
-				now - target.detected_ms, target.ready_ms >= 0,
-				(unsigned long)kernel_dynlib_mapbase_addr(target.pid, 0),
-				next.c_str());
+		Credentials saved;
+		if (!capture_credentials(target.pid, saved)) {
+			progress.next_at_ms = now_ms() + kLoadRetryMs;
+			if (++progress.attempts >= kLoadAttempts)
+				finish_plugin(target, plugin, progress, kFailed, "cannot read the game's credentials");
+			return;
+		}
+
+		bool visible = visible_in_game(target, plugin.path);
+		bool raised = grant_ucred(target.pid);
+
+		if (raised && !visible) {
+			logf("[%s] the game cannot see %s, opening its sandbox for this load",
+				target.title.c_str(), plugin.path.c_str());
+			raised = grant_sandbox(target.pid);
+		}
+
+		if (!target.code_checked) {
+			target.code_checked = true;
+			allow_code_changes(target.pid);
+		}
+		watch_start(target.pid, file_name(plugin.path.c_str()));
+
+		LoadReport report;
+		if (raised)
+			report = load_plugin(target.pid, plugin);
+		else
+			report.note = "cannot raise the game's privileges";
+
+		bool loaded = report.result == LoadResult::Loaded || report.result == LoadResult::Started;
+
+		if (process_is_alive(target.pid) &&
+			!restore_credentials(target.pid, saved, loaded && plugin.keep_privileges))
+			logf("[%s] could not put every privilege back", target.title.c_str());
+
+		if (report.result == LoadResult::Loaded) {
+			std::string note = "loaded";
+			if (report.entry_called && report.entry_result != 0)
+				note += format(", but its plugin_load returned %lld", (long long)report.entry_result);
+			if (!progress.absent.empty())
+				note += format(". It also looks for %s, which is not on the PS5", progress.absent.c_str());
+			finish_plugin(target, plugin, progress, kLoaded, note);
+			return;
+		}
+		if (report.result == LoadResult::Started) {
+			finish_plugin(target, plugin, progress, kStarted, report.note);
+			return;
+		}
+
+		if (!check.problem.empty() && report.result == LoadResult::Refused)
+			report.note = format("%s (%#x)", check.problem.c_str(), report.error);
+
+		progress.note = report.note;
+		progress.next_at_ms = now_ms() + kLoadRetryMs;
+
+		bool give_up = !process_is_alive(target.pid) || report.result == LoadResult::Failed ||
+			report.error == kErrorBadFormat;
+		if (report.result == LoadResult::Again)
+			give_up = give_up || ++progress.not_ready >= kNotReadyLimit;
+		else
+			give_up = give_up || ++progress.attempts >= kLoadAttempts;
+
+		if (give_up) {
+			progress.took_game_down = !process_is_alive(target.pid);
+			finish_plugin(target, plugin, progress, kFailed, report.note);
+		}
+		else
+			logf("[%s] %s: %s, trying again", target.title.c_str(), plugin.path.c_str(), report.note.c_str());
+	}
+
+	void follow_parts(const Target& target, const std::string& plugin, Progress& progress)
+	{
+		if (progress.parts.empty() || now_ms() < progress.next_at_ms)
+			return;
+		progress.next_at_ms = now_ms() + kPartCheckMs;
+
+		const char* part = file_name(progress.parts.front().c_str());
+		long elapsed = now_ms() - progress.finished_ms;
+		uint32_t handle = 0;
+
+		if (find_module_handle(target.pid, part, handle) == 0) {
+			logf("[%s] %s has loaded %s, seen after %ld ms at %#lx", target.title.c_str(), file_name(plugin.c_str()),
+				part, elapsed, (unsigned long)kernel_dynlib_mapbase_addr(target.pid, handle));
+			progress.part_missing.clear();
+			progress.parts.erase(progress.parts.begin());
+		}
+		else if (elapsed >= kPartWaitMs) {
+			logf("[%s] %s has not loaded %s in %ld s", target.title.c_str(), file_name(plugin.c_str()), part,
+				kPartWaitMs / 1000);
+			notify("%s is in the game, but %s did not follow", file_name(plugin.c_str()), part);
+			progress.part_missing = part;
+			progress.parts.clear();
 		}
 	}
 
-	void service_targets(std::unordered_set<pid_t>& seen)
+	// A plugin can't be taken out of a running game, so a different one waits for the
+	// next start instead of going in on top.
+	bool has_leftovers(const Target& target, const std::vector<ResolvedPlugin>& plugins)
 	{
-		for (size_t index = 0; index < g_targets.size();) {
-			Target& target = g_targets[index];
+		for (const auto& entry : target.progress) {
+			bool wanted = std::any_of(plugins.begin(), plugins.end(),
+				[&](const ResolvedPlugin& plugin) { return iequals(plugin.path, entry.first); });
 
-			auto drop = [&]() {
-				seen_insert(seen, target.pid);
-				g_targets.erase(g_targets.begin() + index);
-			};
+			if (!wanted && (entry.second.state == kLoaded || entry.second.state == kStarted))
+				return true;
+		}
+		return false;
+	}
 
-			std::vector<ResolvedPlugin> plugins = collect_plugins(target.title);
+	bool service_target(Target& target)
+	{
+		std::vector<ResolvedPlugin> plugins = collect_plugins(target.title);
+		if (plugins.empty())
+			return false;
 
-			if (plugins.empty()) {
-				drop();
+		if (!image_is_ready(target)) {
+			if (now_ms() - target.detected_ms < kImageWaitMs)
+				return true;
+			target.ready_ms = now_ms();
+			logf("[%s] still not ready after %ld ms, trying anyway", target.title.c_str(), kImageWaitMs);
+		}
+
+		bool wants_data = g_options.expose_data || std::any_of(plugins.begin(), plugins.end(),
+			[](const ResolvedPlugin& plugin) { return plugin.full_data; });
+
+		if (wants_data && !target.data_ready && target.bind_passes < kBindPasses &&
+			now_ms() >= target.mount_retry_at_ms) {
+			target.data_ready = expose_data(target);
+			target.bind_passes++;
+			target.mount_retry_at_ms = now_ms() + kBindRetryMs;
+		}
+		if (wants_data && !target.data_ready && target.bind_passes < kBindPasses)
+			return true;
+
+		bool busy = false;
+		bool leftovers = has_leftovers(target, plugins);
+
+		for (auto& entry : target.progress) {
+			if (entry.second.state == kLoaded || entry.second.state == kStarted)
+				follow_parts(target, entry.first, entry.second);
+		}
+
+		for (const ResolvedPlugin& plugin : plugins) {
+			Progress& progress = target.progress[plugin.path];
+
+			if (plugin.full_data && !progress.data_opened && (progress.state == kLoaded || progress.state == kStarted)) {
+				open_all_data();
+				progress.data_opened = true;
+			}
+
+			if (progress.state != kPending || (leftovers && !progress.right_away))
 				continue;
-			}
-
-			if (target.state.size() != plugins.size())
-				target.state.resize(plugins.size(), kStatePending);
-
-			TargetStats stats = target_stats(target);
-
-			if (stats.pending < 0) {
-				notify("[%s] done: %d of %d failed", target.title.c_str(),
-					stats.failed, (int)plugins.size());
-				logf("[%s] all plugins handled (%d failed)", target.title.c_str(),
-					stats.failed);
-				drop();
-				continue;
-			}
-
-			if (target.ready_ms < 0) {
-				long now = now_ms();
-				int observed = target_observe(target.pid);
-
-				if (observed != target.observed) {
-					target.observed = observed;
-					logf("[%s] image now %s", target.title.c_str(),
-						target_observe_text(observed).c_str());
-				}
-
-				if (target_is_ready(target.pid)) {
-					target.ready_ms = now;
-					int first = target_stats(target).pending;
-					target.next_at_ms = now + (first >= 0 ? plugins[first].delay_ms : 0);
-					logf("[%s] image ready +%ld ms after detection (absolute %ld ms): "
-						"the delay clock starts now (first plugin in %d ms)",
-						target.title.c_str(), now - target.detected_ms, now,
-						first >= 0 ? plugins[first].delay_ms : 0);
-				}
-				else if (now - target.detected_ms >= kImageWaitMs) {
-					logf("[%s] no image evidence after %ld ms; dropping the pid",
-						target.title.c_str(), kImageWaitMs);
-					drop();
-					continue;
-				}
-				else {
-					index++;
-					continue;
-				}
-			}
-
-			if (g_options.expose_data && !target.data_mounted &&
-				target.bind_passes < kBindPasses &&
-				now_ms() >= target.mount_retry_at_ms) {
-				std::vector<std::string> mounts;
-				if (mount_system_data(target.pid, target.title, mounts)) {
-					target.data_mounted = true;
-					target.data_mounts = mounts;
-				}
-				else if (!target.mount_fail_notified &&
-					target.bind_passes + 1 == kBindPasses) {
-					target.mount_fail_notified = true;
-					logf("[%s] /data mirror unavailable; main-thread plugins "
-						"use the transient sandbox escape instead",
-						target.title.c_str());
-				}
-
-				target.bind_passes++;
-				target.mount_retry_at_ms = now_ms() + kBindRetryMs;
-			}
+			busy = true;
 
 			long now = now_ms();
-			if (now < target.next_at_ms) {
-				index++;
+			if ((!progress.right_away && now < target.ready_ms + plugin.delay_ms) || now < progress.next_at_ms)
 				continue;
-			}
 
-			int pending = target_stats(target).pending;
-			if (pending < 0) {
-				index++;
-				continue;
-			}
-
-			ResolvedPlugin plugin = plugins[pending];
-			Credentials saved;
-
-			auto plugin_notify = [&](const char* outcome) {
-				notify("[%s] %s - %s", target.title.c_str(),
-					file_name(plugin.path.c_str()), outcome);
-			};
-
-			auto fail = [&](const std::string& reason, bool restore) {
-				if (restore)
-					restore_credentials(target.pid, saved);
-				logf("[%s] %s: %s", target.title.c_str(), plugin.path.c_str(), reason.c_str());
-				plugin_notify("Failed");
-				target.state[pending] = kFailed;
-				target.dep_missing.clear();
-				target.dep_gave_up = false;
-				target.next_at_ms = now_ms() + kSlowRetryMs;
-				index++;
-			};
-
-			if (!process_is_alive(target.pid)) {
-				logf("[%s] target died before plugin %s", target.title.c_str(),
-					plugin.path.c_str());
-				release_target_data_mount(target);
-				drop();
-				continue;
-			}
-
-			if (access(plugin.path.c_str(), R_OK) != 0) {
-				fail(format("not found (errno %d)", errno), false);
-				continue;
-			}
-
-			int load_up = remote_resolve_nid(target.pid, kNidLoadStartModule) != 0;
-			int pthread_up = remote_resolve_nid(target.pid, kNidPthreadCreate) != 0;
-
-			if (load_up != target.load_up || pthread_up != target.pthread_up) {
-				target.load_up = load_up;
-				target.pthread_up = pthread_up;
-				logf("[%s] loader state: load=%d pthread=%d (the title's own "
-					"module loader is %s)", target.title.c_str(), load_up,
-					pthread_up, (load_up && pthread_up) ? "up" : "not up yet");
-			}
-
-			if (!load_up || !pthread_up) {
-				target.next_at_ms = now + kRetryMs;
-				index++;
-				continue;
-			}
-
-			std::vector<std::string> missing;
-			int missing_count = missing_dependencies(target.pid, plugin.path, missing);
-
-			if (missing_count > 0) {
-				if (target.dep_missing.empty()) {
-					target.dep_since_ms = now;
-					target.dep_gave_up = false;
-				}
-				if (target.dep_missing != missing) {
-					target.dep_missing = missing;
-					logf("[%s] %s: waiting for %d of %d libraries the plugin "
-						"declares: %s", target.title.c_str(), plugin.path.c_str(),
-						missing_count, (int)plugin_deps(plugin.path).declared.size(),
-						join_names(missing).c_str());
-				}
-
-				if (!target.dep_gave_up &&
-					now - target.dep_since_ms < kDepWaitMs) {
-					target.next_at_ms = now + kRetryMs;
-					index++;
-					continue;
-				}
-
-				if (!target.dep_gave_up) {
-					logf("[%s] %s: still missing %s after %ld ms; injecting "
-						"anyway (the title may trap on the first import call)",
-						target.title.c_str(), plugin.path.c_str(),
-						join_names(missing).c_str(), kDepWaitMs);
-					target.dep_gave_up = true;
-				}
-			}
-			else if (!target.dep_missing.empty()) {
-				logf("[%s] %s: all declared libraries are loaded",
-					target.title.c_str(), plugin.path.c_str());
-				target.dep_missing.clear();
-			}
-
-			if (!capture_credentials(target.pid, saved)) {
-				fail("cannot read credentials", false);
-				continue;
-			}
-
-			if (!grant_ucred(target.pid)) {
-				fail("cannot grant privileges", true);
-				continue;
-			}
-
-			bool sandbox_escaped = false;
-			int access_code = 0;
-			bool native_sandbox = target.data_mounted &&
-				remote_access(target.pid, plugin.path, access_code) == 0;
-
-			if (!native_sandbox) {
-				logf("[%s] %s: %s; pointing rootdir/jaildir at the kernel "
-					"root for this load", target.title.c_str(),
-					plugin.path.c_str(),
-					target.data_mounted ?
-						"not readable from the title's sandbox" :
-						"/data is not mirrored in the sandbox");
-				sandbox_escaped = grant_sandbox(target.pid);
-				if (!sandbox_escaped) {
-					fail("cannot open the sandbox", true);
-					continue;
-				}
-			}
-
-			logf("[%s] injecting %s (attempt %d, sandbox %s, %s); main=%#lx",
-				target.title.c_str(), plugin.path.c_str(),
-				target.refusals + 1,
-				sandbox_escaped ? "escaped" : "native",
-				dependencies_text(target.pid, plugin.path).c_str(),
-				(unsigned long)kernel_dynlib_mapbase_addr(target.pid, 0));
-
-			LoadResult result = load_plugin(target.pid, plugin.path,
-				plugin.main_thread);
-
-			bool loaded = result == LoadResult::Confirmed ||
-				result == LoadResult::Started;
-
-			if (!restore_credentials(target.pid, saved))
-				notify("[%s] cannot restore credentials", target.title.c_str());
-
-			if (result == LoadResult::Again) {
-				target.refusals++;
-				if (target.refusals >= kMaxRefusals) {
-					logf("[%s] %s: the title refused %d times, giving up",
-						target.title.c_str(), plugin.path.c_str(), target.refusals);
-					plugin_notify("Failed");
-					target.state[pending] = kFailed;
-					target.dep_missing.clear();
-					target.dep_gave_up = false;
-					target.next_at_ms = now + kSlowRetryMs;
-				}
-				else {
-					long retry_ms = plugin.main_thread ? kMainRetryMs : kRetryMs;
-					logf("[%s] %s: not ready yet (refusal %d of %d), retrying "
-						"in %ld ms", target.title.c_str(), plugin.path.c_str(),
-						target.refusals, kMaxRefusals, retry_ms);
-					target.next_at_ms = now_ms() + retry_ms;
-				}
-				index++;
-				continue;
-			}
-
-			target.refusals = 0;
-
-			if (loaded) {
-				target.state[pending] = kLoaded;
-				logf("[%s] %s -> %s", target.title.c_str(),
-					plugin.path.c_str(),
-					result == LoadResult::Confirmed ? "Success" : "Starting");
-				plugin_notify(result == LoadResult::Confirmed ?
-					"Success" : "Starting");
-			}
-			else {
-				target.state[pending] = kFailed;
-				logf("[%s] %s -> Failed", target.title.c_str(), plugin.path.c_str());
-				plugin_notify("Failed");
-			}
-
-			target.dep_missing.clear();
-			target.dep_gave_up = false;
-
-			int next = pending + 1 < (int)plugins.size() ? pending + 1 : pending;
-			target.next_at_ms = now_ms() + plugins[next].delay_ms;
-
-			if (loaded && g_options.expose_data && !target.data_repaired) {
-				repair_target_data(target.pid);
-				target.data_repaired = true;
-			}
-
-			index++;
+			try_plugin(target, plugin, progress);
+			break;
 		}
+		return busy;
 	}
 
-	pid_t read_lock_owner(const char* path)
+	pid_t read_lock_owner()
 	{
-		FILE* file = fopen(path, "r");
+		FILE* file = fopen(kLockPath, "r");
 		if (!file)
 			return 0;
 
@@ -2544,172 +3155,240 @@ namespace {
 		return owner;
 	}
 
-	bool acquire_lock()
+	// flock instead of only a file: the system releases it even after a crash.
+	bool grab_lock()
 	{
-		for (;;) {
-			int fd = open(kLockPath, O_WRONLY | O_CREAT | O_EXCL, 0644);
-			if (fd >= 0) {
-				char text[32];
-				int length = snprintf(text, sizeof(text), "%d\n", getpid());
-				ssize_t written = write(fd, text, (size_t)length);
-				close(fd);
-				if (written == length)
-					return true;
-				unlink(kLockPath);
+		if (g_lock >= 0)
+			close(g_lock);
+		g_lock = open(kLockPath, O_RDWR | O_CREAT, 0666);
+		return g_lock < 0 || flock(g_lock, LOCK_EX | LOCK_NB) == 0 || errno != EWOULDBLOCK;
+	}
+
+	// Versions up to 2.0 only leave a pid in the file. After a reboot another program
+	// can have that pid, but then it started later than the file was written.
+	bool looks_like_an_old_copy(pid_t owner)
+	{
+		struct stat st;
+
+		if (owner <= 1 || owner == getpid() || stat(kLockPath, &st) != 0 || !process_is_alive(owner))
+			return false;
+
+		time_t started = process_start_time(owner);
+		return started != 0 && started <= st.st_mtime + 2;
+	}
+
+	bool take_over()
+	{
+		pid_t owner = read_lock_owner();
+		bool old_copy = looks_like_an_old_copy(owner);
+		bool held = !grab_lock();
+
+		if (held || old_copy) {
+			logf("asking the running copy (pid %d) to stop", owner);
+			if (owner > 1)
+				kill(owner, SIGTERM);
+			for (int i = 0; i < 100 && process_is_alive(owner); i++)
+				usleep(100000);
+			if (process_is_alive(owner) || !grab_lock()) {
+				logf("the running copy does not stop");
 				return false;
 			}
-
-			if (errno != EEXIST)
-				return false;
-
-			pid_t owner = read_lock_owner(kLockPath);
-			if (owner <= 1) {
-				usleep(10000);
-				owner = read_lock_owner(kLockPath);
-			}
-
-			if (owner > 1 && process_is_alive(owner))
-				return false;
-
-			char stale[64];
-			snprintf(stale, sizeof(stale), "%s.%d", kLockPath, (int)getpid());
-
-			if (rename(kLockPath, stale) != 0) {
-				if (errno == ENOENT)
-					continue;
-				return false;
-			}
-
-			pid_t taken = read_lock_owner(stale);
-			for (int i = 0; i < 10 && taken <= 1; i++) {
-				usleep(10000);
-				taken = read_lock_owner(stale);
-			}
-
-			if (taken > 1 && process_is_alive(taken)) {
-				link(stale, kLockPath);
-				unlink(stale);
-				return false;
-			}
-
-			unlink(stale);
 		}
+
+		std::string text = format("%d\n", (int)getpid());
+		if (g_lock < 0 || ftruncate(g_lock, 0) != 0 || write(g_lock, text.data(), text.size()) < 0)
+			logf("cannot write %s (errno %d)", kLockPath, errno);
+		return true;
 	}
 
 	void release_lock()
 	{
-		char mine[32];
-		snprintf(mine, sizeof(mine), "%d", getpid());
+		if (read_lock_owner() == getpid())
+			unlink(kLockPath);
+		if (g_lock >= 0)
+			close(g_lock);
+	}
 
-		FILE* file = fopen(kLockPath, "r");
-		if (!file)
+	void announce(const char* prefix)
+	{
+		int enabled = 0;
+		std::set<std::string> titles;
+
+		for (const PluginConfig& plugin : g_plugins) {
+			if (!plugin_enabled(plugin) || plugin.title.empty())
+				continue;
+			enabled++;
+			titles.insert(plugin.title == "*" ? "any game" : plugin.title);
+		}
+
+		std::string text = prefix;
+		if (enabled == 0)
+			text += ": no plugin is switched on";
+		else
+			text += format(": %d plugin%s on for %s", enabled, enabled == 1 ? "" : "s",
+				join_names({ titles.begin(), titles.end() }).c_str());
+
+		std::string address = web_address();
+		if (!address.empty())
+			text += "\nSettings: " + address;
+		notify("%s", text.c_str());
+
+		if (!g_warning.empty())
+			notify("Config: %s", g_warning.c_str());
+	}
+
+	void log_config()
+	{
+		logf("options: timeout_s=%d delay_ms=%d main_thread=%d expose_data=%d full_data_access=%d keep_privileges=%d "
+			"unlock_code=%d verbose=%d", g_options.timeout_s, g_options.delay_ms, g_options.main_thread,
+			g_options.expose_data, g_options.full_data, g_options.keep_privileges, g_options.unlock_code,
+			g_options.verbose);
+		for (const PluginConfig& plugin : g_plugins)
+			logf("plugin: title=%s path=%s on=%d delay_ms=%d main_thread=%d full_data_access=%d", plugin.title.c_str(),
+				plugin.path.c_str(), plugin_enabled(plugin), plugin.delay_ms, plugin.main_thread, plugin.full_data);
+	}
+
+	void web_start();
+	void web_stop();
+
+	void look_for_new_plugins()
+	{
+		struct stat st;
+
+		if (stat(kPluginDir, &st) != 0 || st.st_mtime == g_folder_mtime)
+			return;
+		g_folder_mtime = st.st_mtime;
+
+		int added = add_new_plugins();
+		if (added > 0)
+			notify("%d new plugin%s added to the config, switched off", added, added == 1 ? "" : "s");
+	}
+
+	void config_changed(bool from_page)
+	{
+		for (Target& target : g_targets) {
+			for (auto& entry : target.progress) {
+				if (entry.second.state == kFailed)
+					entry.second = Progress();
+			}
+		}
+		log_open();
+		if (!from_page)
+			log_config();
+	}
+
+	void reload_if_changed()
+	{
+		struct stat st;
+
+		if (stat(kConfigPath, &st) != 0 || (st.st_mtime == g_config_mtime && st.st_size == g_config_size))
+			return;
+		if (!config_load())
 			return;
 
-		char text[32] = {};
-		bool owns = fgets(text, sizeof(text), file) &&
-			trim(text) == mine;
-		fclose(file);
-
-		if (owns)
-			unlink(kLockPath);
+		logf("config: the file changed");
+		config_changed(false);
+		web_start();
+		announce("Config updated");
 	}
 
 	void run()
 	{
-		std::unordered_set<pid_t> seen;
+		long alone_since = now_ms();
+		long next_scan = 0;
+		long next_config = now_ms() + kConfigCheckMs;
 
-		long started = now_ms();
-		long timeout_ms = (long)g_options.timeout_s * 1000L;
-
-		while (now_ms() - started < timeout_ms) {
-			for (auto it = seen.begin(); it != seen.end();) {
-				if (process_is_alive(*it))
-					++it;
-				else
-					it = seen.erase(it);
-			}
-			drop_dead_targets();
-			detect_targets(seen);
-			service_targets(seen);
-			heartbeat();
-			usleep(kScanIntervalMs * 1000);
+		if (!g_options.scan_existing) {
+			for (pid_t pid : find_game_processes())
+				g_ignored.insert(pid);
 		}
 
-		logf("timeout after %d s", g_options.timeout_s);
+		while (!g_stop) {
+			bool busy = false;
+
+			// No timeout while a game runs, /data still has to be unmounted after it.
+			if (!g_targets.empty())
+				alone_since = now_ms();
+			else if (g_options.timeout_s > 0 && now_ms() - alone_since >= g_options.timeout_s * 1000L) {
+				logf("no game for %d s", g_options.timeout_s);
+				break;
+			}
+
+			if (now_ms() >= next_config) {
+				reload_if_changed();
+				look_for_new_plugins();
+				next_config = now_ms() + kConfigCheckMs;
+			}
+
+			watch_tick();
+			drop_dead_targets();
+			if (g_targets.empty() || now_ms() >= next_scan) {
+				detect_targets();
+				next_scan = now_ms() + kPlayScanMs;
+			}
+
+			for (Target& target : g_targets)
+				busy = service_target(target) || busy;
+
+			idle(busy ? kBusyTickMs : g_targets.empty() ? kSearchTickMs : kPlayTickMs);
+		}
+
+		// Only for closed games: a plugin may still be using /data in a running one.
+		drop_dead_targets();
+	}
+
+	void on_stop(int)
+	{
+		g_stop = 1;
 	}
 
 }
 
+#include "web.hpp"
+
+#ifndef PLOADER_NO_MAIN
 int main()
 {
 	g_log_start_ms = now_ms();
 
 	signal(SIGSEGV, SIG_DFL);
 	signal(SIGBUS, SIG_DFL);
+	signal(SIGPIPE, SIG_IGN);
+	signal(SIGTERM, on_stop);
 
 	mkdir(kPluginDir, 0777);
 
-	if (!acquire_lock()) {
-		notify("Can't start: already running? If not, delete %s", kLockPath);
-		printf("another ploader is running, or the lock is held: %s\n", kLockPath);
-		return 0;
-	}
+	bool config_ok = config_load();
+	log_open();
 
-	Options defaults;
-	g_options = defaults;
-
-	bool config_ok = config_load(kConfigPath);
-	log_open(kLogPath);
+	time_t clock = time(nullptr);
+	char stamp[32] = {};
+	strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", gmtime(&clock));
 
 	logf("================================================================");
-	logf("pid %d, uid %d, monotonic base %ld ms", (int)getpid(), (int)getuid(), now_ms());
-	logf("own authid %#llx", (unsigned long long)kernel_get_ucred_authid(getpid()));
+	logf("ploader %s (sdk %s), firmware %s, pid %d, %s UTC", PLOADER_VERSION, PLOADER_SDK,
+		firmware_text().c_str(), (int)getpid(), stamp);
 
-	if (!config_ok) {
-		logf("config not found: %s", kConfigPath);
-		notify("config not found");
-		console_out("config not found at %s", kConfigPath);
-		release_lock();
+	if (!take_over()) {
+		notify("Could not start: another copy is running and does not stop");
 		return 0;
 	}
 
-	if (!g_warning.empty()) {
-		logf("config warning: %s", g_warning.c_str());
-		notify("config: %s", g_warning.c_str());
-	}
+	if (!config_ok)
+		config_ok = write_first_config();
+	log_config();
 
-	logf("options: timeout_s=%d delay_ms=%d debug_log=%d console_log=%d "
-		"expose_data=%d", g_options.timeout_s,
-		g_options.delay_ms, g_options.debug_log, g_options.console_log,
-		g_options.expose_data);
+	web_start();
+	announce(format("%s ready on %s", PLOADER_VERSION, firmware_text().c_str()).c_str());
+	look_for_new_plugins();
 
-	if (!has_enabled_plugins()) {
-		logf("no enabled plugins configured");
-		notify("no valid plugins configured");
-		console_out("no valid plugins configured in %s", kConfigPath);
-		release_lock();
-		return 0;
-	}
-
-	for (const PluginConfig& plugin : g_plugins) {
-		logf("plugin: title=%s path=%s inject=%d delay_ms=%d main_thread=%d", plugin.title.c_str(), plugin.path.c_str(), plugin.inject, plugin.delay_ms, plugin.main_thread);
-		log_plugin_deps(plugin.path);
-	}
-
-	notify("Started!");
-	resolve_system_service();
-
-	console_out("pid %d, %d plugin(s) configured, watching %d s", (int)getpid(), (int)g_plugins.size(), g_options.timeout_s);
-	logf("watching for %d s", g_options.timeout_s);
 	run();
 
-	console_out("done after %d s, exiting", g_options.timeout_s);
-	logf("exiting");
-	notify("Exiting...");
-
+	web_stop();
+	notify("Stopped");
+	release_lock();
 	if (g_log)
 		fclose(g_log);
-
-	release_lock();
 	return 0;
 }
+#endif

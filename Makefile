@@ -6,13 +6,21 @@ endif
 
 ELF     := ploader.elf
 SOURCES := main.cpp
-CXXFLAGS += -std=c++17 -Wall -Wextra -O2 -g
+HEADERS := stub.hpp web.hpp $(wildcard web/*)
+VERSION := 2.3.0
+
+# The SDK commit, only shown in the log: make SDK=dfcd88c
+SDK     ?= unknown
+
+CXXFLAGS += -std=c++17 -Wall -Wextra -O2
+CXXFLAGS += -DPLOADER_VERSION='"$(VERSION)"' -DPLOADER_SDK='"$(SDK)"'
 LDFLAGS  +=
 
 all: $(ELF)
 
-$(ELF): $(SOURCES)
+$(ELF): $(SOURCES) $(HEADERS) Makefile
 	$(CXX) $(CXXFLAGS) -o $@ $(SOURCES) $(LDFLAGS)
+	$(STRIP) $@
 
 clean:
 	rm -f $(ELF)
