@@ -95,7 +95,9 @@ namespace {
 	constexpr uint32_t kFirmware14 = 0x14000000;
 
 	constexpr intptr_t kPs4GameBase = 0x400000;
+	constexpr uint32_t kNoFunction = 0xdeadbeef;
 	constexpr uint64_t kGameDataSize = 64 * 1024 * 1024;
+	constexpr uint64_t kMarkStart = 0xcbf29ce484222325;
 
 	constexpr const char* kNidLoadStartModule = "wzvqT4UqKX8";
 	constexpr const char* kNidPthreadCreate = "OxhIB8LB-PQ";
@@ -135,6 +137,8 @@ namespace {
 	constexpr long kWatchAfterMs = 2000;
 	constexpr long kPartCheckMs = 500;
 	constexpr long kPartWaitMs = 60000;
+	constexpr long kSettledMs = 250;
+	constexpr long kDownloadWaitMs = 300000;
 	constexpr long kShortWaitMs = 30000;
 	constexpr long kSoonMs = 60000;
 	constexpr size_t kMaxConsoleLog = 128 * 1024;
@@ -250,6 +254,11 @@ namespace {
 		bool data_opened = false;
 		bool took_game_down = false;
 		std::string copy;
+		const KnownDownload* download = nullptr;
+		time_t download_mtime = 0;
+		off_t download_size = -1;
+		long download_changed_ms = 0;
+		bool download_corrected = false;
 		std::string absent;
 		std::vector<std::string> parts;
 		std::string part_missing;
@@ -2014,44 +2023,53 @@ namespace {
 		return file.good() || file.eof();
 	}
 
-	uint64_t file_mark(const std::string& data)
+	uint64_t add_to_mark(uint64_t mark, const char* data, size_t size)
 	{
-		uint64_t mark = 0xcbf29ce484222325;
-
-		for (char c : data)
-			mark = (mark ^ (uint8_t)c) * 0x100000001b3;
+		for (size_t i = 0; i < size; i++)
+			mark = (mark ^ (uint8_t)data[i]) * 0x100000001b3;
 		return mark;
 	}
 
+	struct KnownMenu {
+		time_t mtime = 0;
+		off_t size = -1;
+		const KnownFile* file = nullptr;
+		const KnownDownload* download = nullptr;
+		const char* name = "";
+	};
+
 	// Cached, because the settings page asks every two seconds.
-	const KnownFile* known_file(const std::string& path)
+	const KnownMenu& known_menu(const std::string& path)
 	{
-		struct Seen {
-			time_t mtime = 0;
-			off_t size = -1;
-			const KnownFile* known = nullptr;
-		};
-		static std::map<std::string, Seen> all;
+		static std::map<std::string, KnownMenu> all;
+		KnownMenu& menu = all[path];
 		struct stat st;
+		std::string data;
 
 		if (stat(path.c_str(), &st) != 0)
-			return nullptr;
+			return menu = KnownMenu();
+		if (menu.size == st.st_size && menu.mtime == st.st_mtime)
+			return menu;
 
-		Seen& seen = all[path];
-		if (seen.size == st.st_size && seen.mtime == st.st_mtime)
-			return seen.known;
-		seen.size = st.st_size;
-		seen.mtime = st.st_mtime;
-		seen.known = nullptr;
+		menu = KnownMenu();
+		menu.size = st.st_size;
+		menu.mtime = st.st_mtime;
+		if (!read_whole_file(path, data))
+			return menu;
 
-		std::string data;
 		for (const KnownFile& known : kKnownFiles) {
-			if ((size_t)st.st_size != known.size || (data.empty() && !read_whole_file(path, data)))
-				continue;
-			if (file_mark(data) == known.mark)
-				seen.known = &known;
+			if (data.size() == known.size && add_to_mark(kMarkStart, data.data(), data.size()) == known.mark) {
+				menu.file = &known;
+				menu.name = known.name;
+			}
 		}
-		return seen.known;
+		for (const KnownDownload& known : kKnownDownloads) {
+			if (data.find(known.path) != std::string::npos) {
+				menu.download = &known;
+				menu.name = known.name;
+			}
+		}
+		return menu;
 	}
 
 	// The Synapse patch, the list is in addresses.hpp. Synapse expects GTA at 0x400000,
@@ -2100,7 +2118,7 @@ namespace {
 	bool choose_file(const Target& target, const ResolvedPlugin& plugin, Progress& progress, std::string& path)
 	{
 		intptr_t base = kernel_dynlib_mapbase_addr(target.pid, 0);
-		const KnownFile* known = plugin.fix_addresses ? known_file(plugin.path) : nullptr;
+		const KnownFile* known = plugin.fix_addresses ? known_menu(plugin.path).file : nullptr;
 		std::string data;
 
 		if (known && base > 0 && base != kPs4GameBase && progress.copy.empty()) {
@@ -2119,6 +2137,115 @@ namespace {
 				target.title.c_str(), file_name(plugin.path.c_str()), known->name, known->count, moved);
 		}
 		path = progress.copy.empty() ? plugin.path : progress.copy;
+		return true;
+	}
+
+	bool correct_download(std::string& data, const KnownDownload& known, uint32_t moved)
+	{
+		std::vector<uint32_t> places(known.places, known.places + known.count);
+		uint64_t mark = kMarkStart;
+
+		for (size_t i = 0; i < known.table_count; i++)
+			places.push_back(known.table + (uint32_t)i * 16);
+		if (data.size() != known.size)
+			return false;
+		for (uint32_t at : places)
+			mark = add_to_mark(mark, &data[at], sizeof(uint32_t));
+		if (mark != known.mark)
+			return false;
+
+		for (uint32_t at : places) {
+			uint32_t value = 0;
+
+			memcpy(&value, &data[at], sizeof(value));
+			if (value == kNoFunction)
+				continue;
+			value += moved;
+			if (value >> 31)
+				return false;
+			memcpy(&data[at], &value, sizeof(value));
+		}
+		for (const AddressPlace& end : known.ends) {
+			uint32_t value = end.value + moved;
+
+			if (value >> 31)
+				return false;
+			memcpy(&data[end.at], &value, sizeof(value));
+		}
+		return true;
+	}
+
+	// What's there before the plugin starts is left over from an earlier start.
+	void expect_download(const Target& target, const ResolvedPlugin& plugin, Progress& progress)
+	{
+		const KnownDownload* known = plugin.fix_addresses ? known_menu(plugin.path).download : nullptr;
+		intptr_t base = kernel_dynlib_mapbase_addr(target.pid, 0);
+		struct stat st;
+
+		progress.download = nullptr;
+		if (!known || base <= 0 || base == kPs4GameBase)
+			return;
+
+		progress.download = known;
+		if (stat((PLOADER_ROOT + std::string(known->path)).c_str(), &st) == 0) {
+			progress.download_mtime = st.st_mtime;
+			progress.download_size = st.st_size;
+		}
+		if (std::find(progress.parts.begin(), progress.parts.end(), known->path) == progress.parts.end())
+			progress.parts.push_back(known->path);
+		logf("[%s] %s downloads %s, its addresses get corrected once it's there", target.title.c_str(),
+			file_name(plugin.path.c_str()), known->path);
+	}
+
+	// Returns true while it has to be called often: the download gets loaded half a second
+	// after it was written.
+	bool follow_download(const Target& target, Progress& progress)
+	{
+		const KnownDownload* known = progress.download;
+		struct stat st;
+
+		if (!known)
+			return false;
+
+		bool expected = now_ms() - progress.finished_ms < kDownloadWaitMs;
+		std::string path = PLOADER_ROOT + std::string(known->path);
+		if (stat(path.c_str(), &st) != 0)
+			return expected;
+		if (st.st_mtime != progress.download_mtime || st.st_size != progress.download_size) {
+			progress.download_mtime = st.st_mtime;
+			progress.download_size = st.st_size;
+			progress.download_changed_ms = now_ms();
+		}
+		if (progress.download_changed_ms == 0)
+			return expected;
+
+		long started = now_ms();
+		uint32_t moved = (uint32_t)(kernel_dynlib_mapbase_addr(target.pid, 0) - kPs4GameBase);
+		std::string data;
+
+		if ((size_t)st.st_size == known->size && read_whole_file(path, data) && correct_download(data, *known, moved)) {
+			Elevated elevated;
+			int fd = open(path.c_str(), O_WRONLY);
+			bool written = fd >= 0 && pwrite(fd, data.data(), data.size(), 0) == (ssize_t)data.size();
+
+			if (fd >= 0)
+				close(fd);
+			progress.download = nullptr;
+			progress.download_corrected = written;
+			if (written)
+				logf("[%s] %s is there: moved %zu addresses in it by %#x in %ld ms", target.title.c_str(), known->path,
+					known->count + known->table_count, moved, now_ms() - started);
+			else
+				logf("[%s] cannot write %s: %s", target.title.c_str(), path.c_str(), strerror(errno));
+			return false;
+		}
+
+		if (now_ms() - progress.download_changed_ms >= kSettledMs) {
+			progress.download_changed_ms = 0;
+			logf("[%s] ploader doesn't know this version of %s (%ld bytes), its addresses stay as they are",
+				target.title.c_str(), known->path, (long)st.st_size);
+			notify("ploader can't correct this version of %s yet", file_name(known->path));
+		}
 		return true;
 	}
 
@@ -3642,7 +3769,7 @@ namespace {
 
 			if (went_in && entry.second.finished_ms >= at) {
 				end.plugin = file_name(entry.first.c_str());
-				end.corrected = !entry.second.copy.empty();
+				end.corrected = !entry.second.copy.empty() || entry.second.download_corrected;
 				at = entry.second.finished_ms;
 			}
 		}
@@ -3792,6 +3919,9 @@ namespace {
 			return;
 		}
 
+		if (progress.attempts == 0 && progress.not_ready == 0)
+			expect_download(target, plugin, progress);
+
 		Credentials saved;
 		if (!capture_credentials(target.pid, saved)) {
 			progress.next_at_ms = now_ms() + kLoadRetryMs;
@@ -3930,8 +4060,10 @@ namespace {
 		bool leftovers = has_leftovers(target, plugins);
 
 		for (auto& entry : target.progress) {
-			if (entry.second.state == kLoaded || entry.second.state == kStarted)
-				follow_parts(target, entry.first, entry.second);
+			if (entry.second.state != kLoaded && entry.second.state != kStarted)
+				continue;
+			busy = follow_download(target, entry.second) || busy;
+			follow_parts(target, entry.first, entry.second);
 		}
 
 		for (const ResolvedPlugin& plugin : plugins) {

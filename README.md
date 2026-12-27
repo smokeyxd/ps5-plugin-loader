@@ -18,7 +18,7 @@ supported, use [nexHEN](https://github.com/ItsJokerZz/nexHEN) for those.
   `/data/plugins/` get added to it (switched off).
 - Lets PS4 games change their own code on 14.xx if your kstuff only allows that for
   PS5 games. Mod menus need this.
-- Patches Synapse 1.9 while loading it, so it doesn't crash on 14.xx
+- Patches Synapse 1.9 and Cyprus while they load, so they don't crash on 14.xx
   ([more](#menus-that-crash-on-14xx)).
 - Unmounts `/data` when the game closes.
 - The log says why a plugin didn't load, and with the verbose log on also why the game
@@ -81,7 +81,7 @@ inject = false
 | `plugin_load` | `true` | Call the plugin's `plugin_load`. |
 | `full_data_access` | `false` | Let the game read and write all of `/data`, not only the folders the plugin mentions. |
 | `keep_privileges` | `false` | Keep the game's raised capabilities after the load. |
-| `fix_addresses` | `true` | Use the Synapse patch on 14.xx, `false` loads the file as it is. |
+| `fix_addresses` | `true` | Patch Synapse and Cyprus on 14.xx, `false` leaves them as they are. |
 
 All of these except `path` also work under `[loader]`, for every plugin at once. Configs
 from 1.0 to 2.0 still work, `ploader.ini` too.
@@ -106,10 +106,13 @@ The PS5 puts it somewhere else at every start. kstuff turns that off up to 13.60
 on 14.xx (as of kstuff-ng 1.06), so those menus crash there no matter how long the delay
 is. With the verbose log on, ploader tells you if that's the reason.
 
-Synapse 1.9 for GTA V 1.57 has a patch: ploader makes a copy in `/data/plugins/.ploader`
-with the addresses corrected for this start and loads that one, your own file stays as it
-is. It only works with that exact version (`synapse.sprx`, 881200 bytes), any other one
-gets loaded without the patch.
+Two menus for GTA V 1.57 have a patch. It only works with these exact versions, any other
+one gets loaded without it:
+
+| Menu | What ploader does |
+| --- | --- |
+| Synapse 1.9 (`synapse.sprx`, 881200 bytes) | Loads a copy from `/data/plugins/.ploader` with the addresses corrected for this start. Your own file stays as it is. |
+| Cyprus (`CyprusMenu.prx`, 1809119 bytes) | Corrects the addresses in the file that Cyprus downloads at every start, right before it gets loaded. You still need your own key, the login isn't touched. |
 
 ---
 
