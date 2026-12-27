@@ -38,6 +38,7 @@
 #include <string>
 #include <vector>
 
+#include "addresses.hpp"
 #include "stub.hpp"
 
 #ifndef PLOADER_VERSION
@@ -201,6 +202,7 @@ namespace {
 		int call_entry = -1;
 		int keep_privileges = -1;
 		int full_data = -1;
+		int fix_addresses = -1;
 		int header_line = -1;
 		int last_line = -1;
 		std::map<std::string, int> key_lines;
@@ -215,6 +217,7 @@ namespace {
 		int call_entry = 1;
 		int keep_privileges = 0;
 		int full_data = 0;
+		int fix_addresses = 1;
 		int scan_existing = 1;
 		int add_new = 1;
 		int debug_log = 1;
@@ -233,6 +236,7 @@ namespace {
 		bool call_entry = true;
 		bool keep_privileges = false;
 		bool full_data = false;
+		bool fix_addresses = true;
 	};
 
 	struct Progress {
@@ -245,6 +249,7 @@ namespace {
 		bool right_away = false;
 		bool data_opened = false;
 		bool took_game_down = false;
+		std::string copy;
 		std::string absent;
 		std::vector<std::string> parts;
 		std::string part_missing;
@@ -297,6 +302,7 @@ namespace {
 		bool early = false;
 		bool wait_may_help = true;
 		bool fixed_address = false;
+		bool corrected = false;
 	};
 
 	GameEnd g_last_end;
@@ -756,6 +762,8 @@ namespace {
 			read_switch(key, value, g_options.keep_privileges);
 		else if (iequals(key, "full_data_access"))
 			read_switch(key, value, g_options.full_data);
+		else if (iequals(key, "fix_addresses"))
+			read_switch(key, value, g_options.fix_addresses);
 		else if (iequals(key, "restore_sandbox") || iequals(key, "default_restore_sandbox"))
 			apply_restore_sandbox(key, value, g_options.keep_privileges);
 		else if (iequals(key, "scan_existing"))
@@ -804,6 +812,8 @@ namespace {
 			read_switch(key, value, pending.keep_privileges);
 		else if (iequals(key, "full_data_access"))
 			read_switch(key, value, pending.full_data);
+		else if (iequals(key, "fix_addresses"))
+			read_switch(key, value, pending.fix_addresses);
 		else if (iequals(key, "restore_sandbox"))
 			apply_restore_sandbox(key, value, pending.keep_privileges);
 		else
@@ -1220,6 +1230,7 @@ namespace {
 			entry.call_entry = (plugin.call_entry < 0 ? g_options.call_entry : plugin.call_entry) != 0;
 			entry.keep_privileges = (plugin.keep_privileges < 0 ? g_options.keep_privileges : plugin.keep_privileges) != 0;
 			entry.full_data = (plugin.full_data < 0 ? g_options.full_data : plugin.full_data) != 0;
+			entry.fix_addresses = (plugin.fix_addresses < 0 ? g_options.fix_addresses : plugin.fix_addresses) != 0;
 			out.push_back(entry);
 		};
 
@@ -1995,6 +2006,122 @@ namespace {
 				(unsigned)(st.st_mode & 07777), strerror(errno));
 	}
 
+	bool read_whole_file(const std::string& path, std::string& data)
+	{
+		std::ifstream file(path, std::ios::binary);
+
+		data.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+		return file.good() || file.eof();
+	}
+
+	uint64_t file_mark(const std::string& data)
+	{
+		uint64_t mark = 0xcbf29ce484222325;
+
+		for (char c : data)
+			mark = (mark ^ (uint8_t)c) * 0x100000001b3;
+		return mark;
+	}
+
+	// Cached, because the settings page asks every two seconds.
+	const KnownFile* known_file(const std::string& path)
+	{
+		struct Seen {
+			time_t mtime = 0;
+			off_t size = -1;
+			const KnownFile* known = nullptr;
+		};
+		static std::map<std::string, Seen> all;
+		struct stat st;
+
+		if (stat(path.c_str(), &st) != 0)
+			return nullptr;
+
+		Seen& seen = all[path];
+		if (seen.size == st.st_size && seen.mtime == st.st_mtime)
+			return seen.known;
+		seen.size = st.st_size;
+		seen.mtime = st.st_mtime;
+		seen.known = nullptr;
+
+		std::string data;
+		for (const KnownFile& known : kKnownFiles) {
+			if ((size_t)st.st_size != known.size || (data.empty() && !read_whole_file(path, data)))
+				continue;
+			if (file_mark(data) == known.mark)
+				seen.known = &known;
+		}
+		return seen.known;
+	}
+
+	// The Synapse patch, the list is in addresses.hpp. Synapse expects GTA at 0x400000,
+	// but on 14.xx the game is somewhere else at every start and Synapse crashes. The
+	// XOR only changes the address, whatever the file has it mixed with.
+	bool correct_addresses(std::string& data, const KnownFile& known, uint32_t moved)
+	{
+		if (data.size() != known.size || known.swap_at + known.swap_size > data.size())
+			return false;
+		memcpy(&data[known.swap_at], known.swap, known.swap_size);
+
+		for (size_t i = 0; i < known.count; i++) {
+			bool subtracted = (known.places[i].at & kSubtracted) != 0;
+			uint32_t at = known.places[i].at & ~kSubtracted;
+			uint32_t value = known.places[i].value;
+			uint32_t right = subtracted ? value - moved : value + moved;
+			uint32_t stored = 0;
+
+			// These instructions can't hold an address above 2 GB.
+			if (at + sizeof(stored) > data.size() || (right >> 31) != (subtracted ? 1u : 0u))
+				return false;
+			memcpy(&stored, &data[at], sizeof(stored));
+			stored ^= value ^ right;
+			memcpy(&data[at], &stored, sizeof(stored));
+		}
+		return true;
+	}
+
+	// Some menus look for themselves by name, so the copy keeps it.
+	std::string write_copy(const std::string& path, const std::string& data)
+	{
+		Elevated elevated;
+		std::string folder = std::string(kPluginDir) + ".ploader";
+		std::string copy = folder + "/" + file_name(path.c_str());
+
+		mkdir(folder.c_str(), 0777);
+		chmod(folder.c_str(), 0777);
+
+		int fd = open(copy.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0777);
+		if (fd < 0)
+			return {};
+		bool written = write(fd, data.data(), data.size()) == (ssize_t)data.size() && fchmod(fd, 0777) == 0;
+		return close(fd) == 0 && written ? copy : std::string();
+	}
+
+	bool choose_file(const Target& target, const ResolvedPlugin& plugin, Progress& progress, std::string& path)
+	{
+		intptr_t base = kernel_dynlib_mapbase_addr(target.pid, 0);
+		const KnownFile* known = plugin.fix_addresses ? known_file(plugin.path) : nullptr;
+		std::string data;
+
+		if (known && base > 0 && base != kPs4GameBase && progress.copy.empty()) {
+			uint32_t moved = (uint32_t)(base - kPs4GameBase);
+
+			if (!read_whole_file(plugin.path, data) || !correct_addresses(data, *known, moved)) {
+				logf("[%s] the addresses in %s could not be corrected", target.title.c_str(), plugin.path.c_str());
+				return false;
+			}
+			progress.copy = write_copy(plugin.path, data);
+			if (progress.copy.empty()) {
+				logf("[%s] no copy of %s: %s", target.title.c_str(), plugin.path.c_str(), strerror(errno));
+				return false;
+			}
+			logf("[%s] %s is %s, made for a game at 0x400000: loading a copy with %zu addresses moved by %#x",
+				target.title.c_str(), file_name(plugin.path.c_str()), known->name, known->count, moved);
+		}
+		path = progress.copy.empty() ? plugin.path : progress.copy;
+		return true;
+	}
+
 	// Mod menus change the game's code, and sceKernelMprotect only allows that because
 	// kstuff watches the call. Some kstuff builds for 14.xx watch it for PS5 programs
 	// only. PS4 games have a call table of their own, so it can be fixed there.
@@ -2379,6 +2506,9 @@ namespace {
 	{
 		if (end.plugin.empty())
 			return end.crash.empty() ? std::string() : "The game crashed: " + end.crash + ".";
+		if (end.fixed_address && end.corrected)
+			return format("The game crashed %ld s after %s went in. ploader missed one of the addresses in it, the log says "
+				"which.", end.after_s, end.plugin.c_str());
 		if (end.fixed_address)
 			return format("The game crashed %ld s after %s went in. %s expects the game at the address a PS4 gives it, "
 				"but on %s the game gets a new one at every start. A longer wait does not help.", end.after_s,
@@ -3512,6 +3642,7 @@ namespace {
 
 			if (went_in && entry.second.finished_ms >= at) {
 				end.plugin = file_name(entry.first.c_str());
+				end.corrected = !entry.second.copy.empty();
 				at = entry.second.finished_ms;
 			}
 		}
@@ -3655,6 +3786,12 @@ namespace {
 		else if (!plugin.full_data && progress.attempts == 0 && progress.not_ready == 0)
 			open_plugin_folders(check.data_paths);
 
+		ResolvedPlugin chosen = plugin;
+		if (!choose_file(target, plugin, progress, chosen.path)) {
+			finish_plugin(target, plugin, progress, kFailed, "a copy with corrected addresses could not be made");
+			return;
+		}
+
 		Credentials saved;
 		if (!capture_credentials(target.pid, saved)) {
 			progress.next_at_ms = now_ms() + kLoadRetryMs;
@@ -3663,12 +3800,12 @@ namespace {
 			return;
 		}
 
-		bool visible = visible_in_game(target, plugin.path);
+		bool visible = visible_in_game(target, chosen.path);
 		bool raised = grant_ucred(target.pid);
 
 		if (raised && !visible) {
 			logf("[%s] the game cannot see %s, opening its sandbox for this load",
-				target.title.c_str(), plugin.path.c_str());
+				target.title.c_str(), chosen.path.c_str());
 			raised = grant_sandbox(target.pid);
 		}
 
@@ -3680,7 +3817,7 @@ namespace {
 
 		LoadReport report;
 		if (raised)
-			report = load_plugin(target.pid, plugin);
+			report = load_plugin(target.pid, chosen);
 		else
 			report.note = "cannot raise the game's privileges";
 
@@ -3919,12 +4056,13 @@ namespace {
 	void log_config()
 	{
 		logf("options: timeout_s=%d delay_ms=%d main_thread=%d expose_data=%d full_data_access=%d keep_privileges=%d "
-			"unlock_code=%d verbose=%d", g_options.timeout_s, g_options.delay_ms, g_options.main_thread,
+			"unlock_code=%d fix_addresses=%d verbose=%d", g_options.timeout_s, g_options.delay_ms, g_options.main_thread,
 			g_options.expose_data, g_options.full_data, g_options.keep_privileges, g_options.unlock_code,
-			g_options.verbose);
+			g_options.fix_addresses, g_options.verbose);
 		for (const PluginConfig& plugin : g_plugins)
-			logf("plugin: title=%s path=%s on=%d delay_ms=%d main_thread=%d full_data_access=%d", plugin.title.c_str(),
-				plugin.path.c_str(), plugin_enabled(plugin), plugin.delay_ms, plugin.main_thread, plugin.full_data);
+			logf("plugin: title=%s path=%s on=%d delay_ms=%d main_thread=%d full_data_access=%d fix_addresses=%d",
+				plugin.title.c_str(), plugin.path.c_str(), plugin_enabled(plugin), plugin.delay_ms, plugin.main_thread,
+				plugin.full_data, plugin.fix_addresses);
 	}
 
 	void log_header()

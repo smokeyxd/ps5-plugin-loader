@@ -296,7 +296,9 @@ function row(p) {
 			el('div', { className: 'line' }, el('div', {}, 'Load on the main thread', el('p', {}, 'If the game freezes, try the other way.')),
 				toggle(p.main, name + ' on the main thread', on => set(p, 'main_thread', on))),
 			el('div', { className: 'line' }, el('div', {}, 'Full access to /data', el('p', {}, 'For menus that do nothing or miss their files. The game can then change anything in there.')),
-				toggle(p.data, name + ' full access to /data', on => set(p, 'full_data_access', on))))
+				toggle(p.data, name + ' full access to /data', on => set(p, 'full_data_access', on))),
+			p.known ? el('div', { className: 'line' }, el('div', {}, 'Correct its addresses', el('p', {}, p.known + ' is made for a PS4 and looks for the game in the wrong place on 14.xx. This loads a corrected copy. Experimental.')),
+				toggle(p.fix, name + ' correct its addresses', on => set(p, 'fix_addresses', on))) : '')
 		if (p.here && p.state !== 'in' && p.state !== 'busy' && p.state !== 'missing')
 			more.append(el('button', { className: 'now', onclick: () => load(p) }, 'Load now'))
 		item.append(more)

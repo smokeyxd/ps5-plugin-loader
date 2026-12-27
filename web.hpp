@@ -148,6 +148,8 @@ namespace {
 		int delay = plugin.delay_ms < 0 ? g_options.delay_ms : plugin.delay_ms;
 		int main_thread = plugin.main_thread < 0 ? g_options.main_thread : plugin.main_thread;
 		int full_data = plugin.full_data < 0 ? g_options.full_data : plugin.full_data;
+		int fix = plugin.fix_addresses < 0 ? g_options.fix_addresses : plugin.fix_addresses;
+		const KnownFile* known_menu = known_file(plugin.path);
 		long left = 0;
 		std::string note;
 		std::string absent;
@@ -183,7 +185,8 @@ namespace {
 				main_thread ? "true" : "false", full_data ? "true" : "false", std::max(left, 0L), state) +
 			",\"name\":" + json_text(short_path(plugin.path)) + ",\"title\":" + json_text(plugin.title) +
 			",\"note\":" + json_text(note) + ",\"absent\":" + json_text(absent) +
-			",\"part\":" + json_text(part) + "}";
+			",\"part\":" + json_text(part) + ",\"known\":" + json_text(known_menu ? known_menu->name : "") +
+			",\"fix\":" + (fix ? "true" : "false") + "}";
 	}
 
 	std::string state_json()
@@ -306,7 +309,7 @@ namespace {
 		int parsed = 0;
 
 		if (key == "inject" || key == "main_thread" || key == "plugin_load" || key == "keep_privileges" ||
-			key == "full_data_access") {
+			key == "full_data_access" || key == "fix_addresses") {
 			if (!parse_bool(value, parsed))
 				return "That value does not work here.";
 			set_plugin_value(index, key, parsed ? "true" : "false");

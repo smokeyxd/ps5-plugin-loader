@@ -4,9 +4,8 @@ Fork of [ploader by Entity6](https://github.com/entity6/ps5-plugin-loader), a PR
 injector for PS5, with 14.42 support and some fixes and extras I wanted.
 
 **Status:** works on **`CUSAxxxxx`** titles. Tested on my PS5 on 14.42 with GTA V 1.57
-(`CUSA00411`) in single player: Zyrow works, Synapse 1.9 still crashes
-([why](#menus-that-crash-on-14xx)). **`PPSAxxxxx`** titles are not supported, use
-[nexHEN](https://github.com/ItsJokerZz/nexHEN) for those.
+(`CUSA00411`) in single player with Zyrow and Synapse 1.9. **`PPSAxxxxx`** titles are not
+supported, use [nexHEN](https://github.com/ItsJokerZz/nexHEN) for those.
 
 ---
 
@@ -19,6 +18,8 @@ injector for PS5, with 14.42 support and some fixes and extras I wanted.
   `/data/plugins/` get added to it (switched off).
 - Lets PS4 games change their own code on 14.xx if your kstuff only allows that for
   PS5 games. Mod menus need this.
+- Patches Synapse 1.9 while loading it, so it doesn't crash on 14.xx
+  ([more](#menus-that-crash-on-14xx)).
 - Unmounts `/data` when the game closes.
 - The log says why a plugin didn't load, and with the verbose log on also why the game
   crashed.
@@ -80,6 +81,7 @@ inject = false
 | `plugin_load` | `true` | Call the plugin's `plugin_load`. |
 | `full_data_access` | `false` | Let the game read and write all of `/data`, not only the folders the plugin mentions. |
 | `keep_privileges` | `false` | Keep the game's raised capabilities after the load. |
+| `fix_addresses` | `true` | Use the Synapse patch on 14.xx, `false` loads the file as it is. |
 
 All of these except `path` also work under `[loader]`, for every plugin at once. Configs
 from 1.0 to 2.0 still work, `ploader.ini` too.
@@ -102,8 +104,12 @@ from 1.0 to 2.0 still work, `ploader.ini` too.
 A lot of menus expect the game at `0x400000`, because that's where a PS4 always puts it.
 The PS5 puts it somewhere else at every start. kstuff turns that off up to 13.60, but not
 on 14.xx (as of kstuff-ng 1.06), so those menus crash there no matter how long the delay
-is. Synapse 1.9 is one of them. With the verbose log on, ploader tells you if that's the
-reason.
+is. With the verbose log on, ploader tells you if that's the reason.
+
+Synapse 1.9 for GTA V 1.57 has a patch: ploader makes a copy in `/data/plugins/.ploader`
+with the addresses corrected for this start and loads that one, your own file stays as it
+is. It only works with that exact version (`synapse.sprx`, 881200 bytes), any other one
+gets loaded without the patch.
 
 ---
 
