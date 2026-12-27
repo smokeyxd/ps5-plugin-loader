@@ -34,6 +34,7 @@
 #include <iterator>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -107,6 +108,11 @@ namespace {
 	constexpr long kTraceRetryMs = 1000;
 	constexpr int  kTraceShown = 12;
 	constexpr int  kTraceFaults = 20000;
+	constexpr uint64_t kHandlerStack = 256 * 1024;
+	constexpr uint64_t kStackLooks = 64;
+	constexpr int  kStackShown = 8;
+	constexpr size_t kWrittenShown = 12;
+	constexpr int  kWrittenLines = 30;
 	constexpr long kPlayScanMs = 2000;
 	constexpr long kConfigCheckMs = 1000;
 	constexpr long kRetryMs = 50;
@@ -289,6 +295,7 @@ namespace {
 		std::string crashed_in;
 		long after_s = 0;
 		bool early = false;
+		bool wait_may_help = true;
 		bool fixed_address = false;
 	};
 
@@ -1851,6 +1858,128 @@ namespace {
 		}
 	}
 
+	struct WrittenFile {
+		time_t when = 0;
+		off_t size = 0;
+		std::string path;
+	};
+
+	void find_written(const std::string& path, int depth, dev_t device, time_t since, int& budget,
+		std::vector<WrittenFile>& found)
+	{
+		struct stat st;
+
+		if (budget-- <= 0 || (depth == 0 ? stat(path.c_str(), &st) : lstat(path.c_str(), &st)) != 0)
+			return;
+		if (depth == 0)
+			device = st.st_dev;
+		else if (st.st_dev != device)
+			return;
+
+		if (S_ISREG(st.st_mode) && st.st_mtime >= since && strncmp(file_name(path.c_str()), "ploader.", 8) != 0) {
+			WrittenFile file;
+			file.when = st.st_mtime;
+			file.size = st.st_size;
+			file.path = path;
+			found.push_back(file);
+		}
+		else if (S_ISDIR(st.st_mode) && depth < kMaxDataDepth) {
+			for (const std::string& name : list_dir(path))
+				find_written(path + "/" + name, depth + 1, device, since, budget, found);
+		}
+	}
+
+	bool is_named_after(const std::string& entry, const std::string& plugin)
+	{
+		std::string names[] = { entry.substr(0, entry.rfind('.')), plugin.substr(0, plugin.rfind('.')) };
+
+		for (std::string& name : names)
+			std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return (char)tolower(c); });
+		return names[0].size() >= 4 && names[1].size() >= 4 &&
+			(names[0].find(names[1]) != std::string::npos || names[1].find(names[0]) != std::string::npos);
+	}
+
+	bool is_log_name(std::string name)
+	{
+		static const char* const kWords[] = { "log", "crash", "error", "debug", "trace", "dump", ".txt" };
+
+		std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return (char)tolower(c); });
+		return std::any_of(std::begin(kWords), std::end(kWords), [&](const char* word) {
+			return name.find(word) != std::string::npos;
+		});
+	}
+
+	void log_file_end(const std::string& path, off_t size)
+	{
+		char buffer[8192];
+		FILE* file = fopen(path.c_str(), "rb");
+		size_t len = 0;
+
+		if (!file)
+			return;
+		off_t from = std::max<off_t>(0, size - (off_t)sizeof(buffer));
+		if (fseeko(file, from, SEEK_SET) == 0)
+			len = fread(buffer, 1, sizeof(buffer), file);
+		fclose(file);
+
+		std::vector<std::string> lines(1);
+		size_t strange = 0;
+		for (size_t i = 0; i < len; i++) {
+			unsigned char c = (unsigned char)buffer[i];
+			if (c == '\n')
+				lines.emplace_back();
+			else if (c == '\t' || c >= ' ')
+				lines.back().push_back((char)c);
+			else if (c != '\r')
+				strange++;
+		}
+		if (strange * 20 > len) {
+			logf("written:   is not text");
+			return;
+		}
+		if (from > 0)
+			lines.erase(lines.begin());
+		if (!lines.empty() && lines.back().empty())
+			lines.pop_back();
+		for (size_t i = lines.size() > kWrittenLines ? lines.size() - kWrittenLines : 0; i < lines.size(); i++)
+			logf("written:   %s", lines[i].substr(0, 300).c_str());
+	}
+
+	// Only the names of other files are logged, because people post this log.
+	void log_written_files(time_t since, const std::string& plugin)
+	{
+		Elevated elevated;
+		std::vector<WrittenFile> found;
+		size_t prefix = 0;
+		int budget = kMaxDataEntries;
+
+		for (const char* source : kDataDirs) {
+			if (list_dir(source).empty())
+				continue;
+			find_written(source, 0, 0, since, budget, found);
+			prefix = strlen(source);
+			break;
+		}
+
+		std::sort(found.begin(), found.end(), [](const WrittenFile& a, const WrittenFile& b) { return a.when > b.when; });
+		if (found.empty())
+			logf("written: nothing in /data since %s went in", plugin.c_str());
+		for (size_t i = 0; i < found.size() && i < kWrittenShown; i++) {
+			std::string path = found[i].path.substr(prefix + 1);
+			std::stringstream parts(path);
+			std::string part;
+			bool own = false;
+
+			while (std::getline(parts, part, '/'))
+				own = own || is_named_after(part, plugin);
+			logf("written: /data/%s, %ld bytes", path.c_str(), (long)found[i].size);
+			if (own && is_log_name(file_name(path.c_str())))
+				log_file_end(found[i].path, found[i].size);
+		}
+		if (found.size() > kWrittenShown)
+			logf("written: and %zu more", found.size() - kWrittenShown);
+	}
+
 	// The PS5 doesn't load files without the execute bits, and some FTP apps don't
 	// set them.
 	void make_loadable(const std::string& path)
@@ -1988,6 +2117,7 @@ namespace {
 		long started_ms = 0;
 		long closed_ms = 0;
 		long crashed_ms = 0;
+		time_t started_at = 0;
 		size_t reports = 0;
 		size_t copied = 0;
 		CrashReport report;
@@ -2229,6 +2359,7 @@ namespace {
 		g_watch.pid = pid;
 		g_watch.plugin = plugin;
 		g_watch.started_ms = now_ms();
+		g_watch.started_at = time(nullptr);
 		g_watch.threads = game_threads(pid);
 		g_console_line.clear();
 
@@ -2257,7 +2388,8 @@ namespace {
 		if (!crash.empty() && !end.crashed_in.empty())
 			crash += " in " + end.crashed_in;
 		return format("The game %s %ld s after %s went in%s.%s", crash.empty() ? "closed" : "crashed", end.after_s,
-			end.plugin.c_str(), crash.empty() ? "" : (": " + crash).c_str(), end.early ? " Try a longer wait." : "");
+			end.plugin.c_str(), crash.empty() ? "" : (": " + crash).c_str(),
+			end.early && end.wait_may_help ? " Try a longer wait." : "");
 	}
 
 	void explain_crash(const CrashReport& crash, GameEnd& end)
@@ -2265,6 +2397,13 @@ namespace {
 		end.crash = crash.reason.empty() ? crash.signal : crash.reason;
 		if (end.crash.empty())
 			return;
+
+		// This is what the PS5 reports when a game calls exit().
+		if (atoi(end.crash.c_str()) == SIGSYS) {
+			end.crash = "it was told to exit, or made a system call that games may not make (SIGSYS)";
+			end.wait_may_help = false;
+			return;
+		}
 
 		for (const Module& module : crash.modules) {
 			if (crash.code >= module.start && crash.code < module.end)
@@ -2312,6 +2451,8 @@ namespace {
 			explain_fault(!g_watch.crash.signal.empty(), g_last_end);
 			if (g_watch.crashed_ms != 0)
 				g_last_end.after_s = (g_watch.crashed_ms - g_watch.started_ms + 500) / 1000;
+			if (!g_last_end.crash.empty() || g_last_end.early)
+				log_written_files(g_watch.started_at - 1, g_watch.plugin);
 			logf("verbose: done watching, %s", g_last_end.crash.empty() ? "the console did not report a crash"
 				: end_text(g_last_end).c_str());
 			watch_stop();
@@ -2501,47 +2642,88 @@ namespace {
 
 	Trace g_trace;
 
+	struct Fault {
+		int signal = 0;
+		int trap = 0;
+		unsigned long error = 0;
+		unsigned long address = 0;
+		unsigned long jump_from = 0;
+		unsigned long jump_to = 0;
+		bool sent = false;
+		struct reg regs = {};
+	};
+
 	bool is_tracing()
 	{
 		return g_trace.pid >= 0;
 	}
 
-	std::string place_text(pid_t pid, uint64_t address, std::string* file = nullptr)
+	bool find_place(pid_t pid, uint64_t address, std::string& text, std::string* path_out = nullptr)
 	{
 		uint32_t handle = 0;
 		char path[256] = {};
 
 		if (kernel_dynlib_find_handle(pid, (intptr_t)address, &handle) != 0)
-			return format("%#lx", (unsigned long)address);
+			return false;
 		if (kernel_dynlib_path(pid, handle, path, sizeof(path) - 1) != 0 || !path[0])
 			snprintf(path, sizeof(path), "module %u", handle);
-		if (file)
-			*file = file_name(path);
-		return format("%s+%#lx", file_name(path),
+		if (path_out)
+			*path_out = path;
+		text = format("%s+%#lx", file_name(path),
 			(unsigned long)(address - (uint64_t)kernel_dynlib_mapbase_addr(pid, handle)));
+		return true;
 	}
 
-	std::string fault_text(const struct __siginfo& info)
+	void note_file(const std::string& path)
 	{
-		switch (info.si_trapno) {
+		bool plugin = path.find("/data/") != std::string::npos;
+
+		if (path.empty() || (!g_trace.file.empty() && (!plugin || g_trace.file.find("/data/") != std::string::npos)))
+			return;
+		g_trace.file = path;
+	}
+
+	std::string place_text(pid_t pid, uint64_t address, bool note = false)
+	{
+		std::string text;
+		std::string path;
+
+		if (!find_place(pid, address, text, &path))
+			return format("%#lx", (unsigned long)address);
+		if (note)
+			note_file(path);
+		return text;
+	}
+
+	std::string fault_text(const Fault& fault)
+	{
+		switch (fault.trap) {
 		case 1:
 			return "invalid instruction";
 		case 3:
 			return "breakpoint";
 		case 9:
 			return "protection fault, the address makes no sense";
-		case 12:
-			if ((unsigned long)info.si_addr < 0x10000)
-				return format("a pointer that was never set (0x%lx)", (unsigned long)info.si_addr);
-			return format("page fault, %#lx %s", (unsigned long)info.si_addr,
-				info.si_code == SEGV_MAPERR ? "does not exist" : "may not be used like that");
+		case 12: {
+			bool there = (fault.error & 1) != 0;
+			bool writing = (fault.error & 2) != 0;
+			bool running = (fault.error & 16) != 0;
+
+			if (fault.address < 0x10000)
+				return format("a pointer that was never set (0x%lx)", fault.address);
+			return format("page fault, %s %#lx, which %s", running ? "running" : writing ? "writing" : "reading",
+				fault.address, !there ? "does not exist" : running ? "is not code" : writing ? "is write-protected"
+				: "may not be read");
+		}
 		case 18:
 			return "division by zero";
 		}
-		return format("signal %d, trap %d, address %#lx", info.si_signo, info.si_trapno, (unsigned long)info.si_addr);
+		if (fault.signal == SIGSYS)
+			return "a system call that games may not make, or the game was told to exit";
+		return format("signal %d, trap %d, address %#lx", fault.signal, fault.trap, fault.address);
 	}
 
-	std::string callers_text(pid_t pid, const struct reg& regs)
+	std::string callers_text(pid_t pid, const struct reg& regs, bool note = false)
 	{
 		std::string text;
 		uint64_t frame = (uint64_t)regs.r_rbp;
@@ -2552,7 +2734,7 @@ namespace {
 			if (frame < 0x10000 || (frame & 7) != 0 ||
 				remote_read_running(pid, (intptr_t)frame, pair, sizeof(pair)) != 0 || pair[1] < 0x10000)
 				break;
-			text += (text.empty() ? "" : " < ") + place_text(pid, pair[1]);
+			text += (text.empty() ? "" : " < ") + place_text(pid, pair[1], note);
 			if (pair[0] <= frame)
 				break;
 			frame = pair[0];
@@ -2560,54 +2742,249 @@ namespace {
 		return text.empty() ? "unknown" : text;
 	}
 
-	bool note_fault(int signal)
+	// Unused pages in the middle of a large variable don't exist. They read as zero,
+	// stopping there would miss everything behind them.
+	std::vector<uint64_t> read_stack(pid_t pid, uint64_t from, uint64_t to)
 	{
-		struct ptrace_lwpinfo info = {};
-		struct reg regs = {};
-		pid_t pid = g_trace.pid;
+		std::vector<uint64_t> stack;
 
-		if (call_ptrace(PT_LWPINFO, pid, (caddr_t)&info, sizeof(info)) != 0 ||
-			call_ptrace(PT_GETREGS, info.pl_lwpid, (caddr_t)&regs, 0) != 0)
-			return true;
+		for (uint64_t at = from & ~7ul; at < to;) {
+			uint64_t page[4096 / 8] = {};
+			size_t len = std::min<uint64_t>(4096 - (at & 4095), (to - at + 7) & ~7ul);
 
-		const struct __siginfo& cause = info.pl_siginfo;
-		bool known = (info.pl_flags & PL_FLAG_SI) != 0;
+			remote_read_running(pid, (intptr_t)at, page, len);
+			stack.insert(stack.end(), page, page + len / 8);
+			at += len;
+		}
+		return stack;
+	}
 
-		if (known && (cause.si_code == SI_LWP || cause.si_code == SI_USER)) {
-			logf("trace: thread %d \"%.*s\" was sent signal %d by the program itself, at %s < %s", (int)info.pl_lwpid,
-				(int)sizeof(info.pl_tdname), info.pl_tdname, signal, place_text(pid, (uint64_t)regs.r_rip).c_str(),
-				callers_text(pid, regs).c_str());
-			g_trace.gave_up = g_trace.faults > 0;
-			return false;
+	// Not every function keeps a frame pointer, so callers_text() misses some.
+	std::string stack_text(pid_t pid, const std::vector<uint64_t>& stack, uint64_t top, int most)
+	{
+		std::map<uint64_t, bool> regions;
+		std::set<uint64_t> seen;
+		std::string text;
+
+		for (uint64_t value : stack) {
+			std::string place;
+
+			if (value < 0x10000 || value >= 0x800000000000 || (value > top - 0x100000 && value < top + 0x1000000))
+				continue;
+			auto region = regions.find(value >> 16);
+			if ((region != regions.end() && !region->second) || !seen.insert(value).second)
+				continue;
+			bool found = find_place(pid, value, place);
+			if (region == regions.end())
+				regions[value >> 16] = found;
+			if (!found)
+				continue;
+			text += (text.empty() ? "" : ", ") + place;
+			if (--most <= 0)
+				break;
+		}
+		return text.empty() ? "nothing from any file" : text;
+	}
+
+	std::string code_text(pid_t pid, intptr_t address, size_t len)
+	{
+		uint8_t code[32] = {};
+		std::string text;
+
+		if (remote_read_running(pid, address, code, std::min(len, sizeof(code))) != 0)
+			return "cannot be read ";
+		for (size_t i = 0; i < std::min(len, sizeof(code)); i++)
+			text += format("%02x ", code[i]);
+		return text;
+	}
+
+	void log_fault(pid_t pid, const Fault& fault)
+	{
+		const struct reg& regs = fault.regs;
+		const std::pair<const char*, uint64_t> named[] = {
+			{ "rax", regs.r_rax }, { "rbx", regs.r_rbx }, { "rcx", regs.r_rcx }, { "rdx", regs.r_rdx },
+			{ "rsi", regs.r_rsi }, { "rdi", regs.r_rdi }, { "r8", regs.r_r8 }, { "r9", regs.r_r9 },
+			{ "r10", regs.r_r10 }, { "r11", regs.r_r11 }, { "r12", regs.r_r12 }, { "r13", regs.r_r13 },
+			{ "r14", regs.r_r14 }, { "r15", regs.r_r15 },
+		};
+		std::string pointers;
+
+		for (const auto& entry : named) {
+			std::string place;
+			if (entry.second >= 0x10000 && entry.second < 0x800000000000 && find_place(pid, entry.second, place))
+				pointers += format("%s%s = %s", pointers.empty() ? "" : ", ", entry.first, place.c_str());
 		}
 
-		g_trace.faults++;
-		g_trace.file.clear();
-		g_trace.what = known ? fault_text(cause) : format("signal %d", signal);
-		g_trace.address = known && cause.si_trapno == 12 ? (uint64_t)cause.si_addr : 0;
-		std::string place = place_text(pid, (uint64_t)regs.r_rip, &g_trace.file);
-
-		// Plugins that probe addresses cause the same fault over and over.
-		if (g_trace.shown >= kTraceShown || !g_trace.places.insert((uint64_t)regs.r_rip).second)
-			return g_trace.faults < kTraceFaults;
-		g_trace.shown++;
-
-		uint8_t code[16] = {};
-		std::string bytes;
-		if (remote_read_running(pid, (intptr_t)regs.r_rip, code, sizeof(code)) == 0) {
-			for (uint8_t byte : code)
-				bytes += format("%02x ", byte);
-		}
-
-		logf("trace: fault %d %ld ms after the start, thread %d \"%.*s\": %s", g_trace.faults,
-			now_ms() - g_trace.started_ms, (int)info.pl_lwpid, (int)sizeof(info.pl_tdname), info.pl_tdname,
-			g_trace.what.c_str());
-		logf("trace:   at %s < %s", place.c_str(), callers_text(pid, regs).c_str());
-		logf("trace:   code %s", bytes.empty() ? "cannot be read" : bytes.c_str());
+		logf("trace:   at %s < %s", place_text(pid, (uint64_t)regs.r_rip, true).c_str(),
+			callers_text(pid, regs, true).c_str());
+		uint64_t top = (uint64_t)regs.r_rsp;
+		logf("trace:   on the stack: %s", stack_text(pid, read_stack(pid, top, top + kStackLooks * 8), top,
+			kStackShown).c_str());
+		logf("trace:   code %s| before it %s", code_text(pid, regs.r_rip, 16).c_str(),
+			code_text(pid, regs.r_rip - 32, 32).c_str());
+		if (fault.jump_from)
+			logf("trace:   last jump from %s to %s", place_text(pid, fault.jump_from).c_str(),
+				place_text(pid, fault.jump_to).c_str());
 		logf("trace:   rax=%lx rbx=%lx rcx=%lx rdx=%lx rsi=%lx rdi=%lx rbp=%lx rsp=%lx", regs.r_rax, regs.r_rbx,
 			regs.r_rcx, regs.r_rdx, regs.r_rsi, regs.r_rdi, regs.r_rbp, regs.r_rsp);
 		logf("trace:   r8=%lx r9=%lx r10=%lx r11=%lx r12=%lx r13=%lx r14=%lx r15=%lx", regs.r_r8, regs.r_r9,
 			regs.r_r10, regs.r_r11, regs.r_r12, regs.r_r13, regs.r_r14, regs.r_r15);
+		if (!pointers.empty())
+			logf("trace:   %s", pointers.c_str());
+	}
+
+	// The PS5 doesn't report an error to the debugger when the program has a handler for
+	// it. But the kernel leaves the thread's state (mcontext_t) on the stack for that
+	// handler, so it can be read from there while the handler runs.
+	bool find_caught_fault(const std::vector<uint64_t>& stack, Fault& fault)
+	{
+		enum { kRdi = 1, kRsi, kRdx, kRcx, kR8, kR9, kRax, kRbx, kRbp, kR10, kR11, kR12, kR13, kR14, kR15, kTrap,
+			kAddress, kDataSegments, kError, kRip, kCodeSegment, kFlags, kRsp, kStackSegment, kSize, kStateEnd };
+		constexpr uint64_t kPs5Size = 0x480;
+		constexpr size_t kJumpFrom = 28;
+		bool found = false;
+
+		for (size_t i = 0; i + kStateEnd <= stack.size(); i++) {
+			const uint64_t* state = &stack[i];
+			uint64_t size = state[kSize];
+
+			if ((state[kCodeSegment] != 0x43 && state[kCodeSegment] != 0x33) || state[kStackSegment] != 0x3b ||
+				size < 0x300 || size > 0x1000 || (size & 7) != 0)
+				continue;
+
+			Fault caught;
+			struct __siginfo info = {};
+			size_t behind = i + (size + 52 + 15) / 16 * 2;
+
+			if (behind + sizeof(info) / 8 <= stack.size())
+				memcpy(&info, &stack[behind], sizeof(info));
+			if (info.si_signo > 0 && info.si_signo < 32) {
+				caught.signal = info.si_signo;
+				caught.sent = info.si_code == SI_LWP || info.si_code == SI_USER;
+			}
+			caught.trap = (int)(uint32_t)state[kTrap];
+			caught.address = state[kAddress];
+			caught.error = state[kError];
+			if (size == kPs5Size && i + kJumpFrom + 1 < stack.size()) {
+				caught.jump_from = state[kJumpFrom];
+				caught.jump_to = state[kJumpFrom + 1];
+			}
+			caught.regs.r_rdi = (register_t)state[kRdi];
+			caught.regs.r_rsi = (register_t)state[kRsi];
+			caught.regs.r_rdx = (register_t)state[kRdx];
+			caught.regs.r_rcx = (register_t)state[kRcx];
+			caught.regs.r_r8 = (register_t)state[kR8];
+			caught.regs.r_r9 = (register_t)state[kR9];
+			caught.regs.r_rax = (register_t)state[kRax];
+			caught.regs.r_rbx = (register_t)state[kRbx];
+			caught.regs.r_rbp = (register_t)state[kRbp];
+			caught.regs.r_r10 = (register_t)state[kR10];
+			caught.regs.r_r11 = (register_t)state[kR11];
+			caught.regs.r_r12 = (register_t)state[kR12];
+			caught.regs.r_r13 = (register_t)state[kR13];
+			caught.regs.r_r14 = (register_t)state[kR14];
+			caught.regs.r_r15 = (register_t)state[kR15];
+			caught.regs.r_rip = (register_t)state[kRip];
+			caught.regs.r_rsp = (register_t)state[kRsp];
+
+			// This can be a signal the program sent itself, then the real error is
+			// further down.
+			if (!found || !caught.sent)
+				fault = caught;
+			found = true;
+			if (!caught.sent)
+				break;
+			i += kStateEnd;
+		}
+		return found;
+	}
+
+	bool read_caught_fault(pid_t pid, const struct reg& now, Fault& fault, std::vector<uint64_t>& stack)
+	{
+		uint64_t start = (uint64_t)now.r_rsp & ~7ul;
+		uint64_t end = start + kHandlerStack;
+		uint64_t frame = (uint64_t)now.r_rbp;
+		uint64_t last = 0;
+
+		// What comes long after the outermost frame belongs to other threads.
+		for (int i = 0; i < 64 && frame >= start && frame < end && (frame & 7) == 0; i++) {
+			uint64_t next = 0;
+
+			last = frame;
+			if (remote_read_running(pid, (intptr_t)frame, &next, sizeof(next)) != 0 || next <= frame)
+				break;
+			frame = next;
+		}
+		if (last)
+			end = std::min(end, last + 8192);
+
+		stack = read_stack(pid, start, end);
+		return find_caught_fault(stack, fault);
+	}
+
+	void count_fault(const Fault& fault)
+	{
+		g_trace.faults++;
+		g_trace.file.clear();
+		g_trace.what = fault_text(fault);
+		g_trace.address = fault.trap == 12 ? fault.address : 0;
+	}
+
+	bool note_fault(int signal)
+	{
+		struct ptrace_lwpinfo info = {};
+		pid_t pid = g_trace.pid;
+		Fault fault;
+
+		if (call_ptrace(PT_LWPINFO, pid, (caddr_t)&info, sizeof(info)) != 0 ||
+			call_ptrace(PT_GETREGS, info.pl_lwpid, (caddr_t)&fault.regs, 0) != 0) {
+			logf("trace: signal %d, but not from where (errno %d)", signal, errno);
+			return true;
+		}
+
+		std::string thread = format("thread %d \"%.*s\"", (int)info.pl_lwpid, (int)sizeof(info.pl_tdname), info.pl_tdname);
+		fault.signal = signal;
+		fault.error = fault.regs.r_err;
+		if (info.pl_flags & PL_FLAG_SI) {
+			const struct __siginfo& cause = info.pl_siginfo;
+			fault.trap = cause.si_trapno;
+			fault.address = (unsigned long)cause.si_addr;
+			fault.sent = cause.si_code == SI_LWP || cause.si_code == SI_USER;
+		}
+
+		if (fault.sent) {
+			Fault caught;
+			std::vector<uint64_t> stack;
+
+			logf("trace: %s was sent signal %d by the program itself, at %s < %s", thread.c_str(), signal,
+				place_text(pid, (uint64_t)fault.regs.r_rip).c_str(), callers_text(pid, fault.regs).c_str());
+			if (!read_caught_fault(pid, fault.regs, caught, stack)) {
+				if (g_trace.faults == 0) {
+					log_fault(pid, fault);
+					logf("trace: no error that it caught before that, further down the stack: %s",
+						stack_text(pid, stack, (uint64_t)fault.regs.r_rsp, kStackShown * 5).c_str());
+				}
+			}
+			else if (!g_trace.places.count((uint64_t)caught.regs.r_rip)) {
+				count_fault(caught);
+				logf("trace: that is only how it ends the game. The error it caught before: %s", g_trace.what.c_str());
+				log_fault(pid, caught);
+			}
+			g_trace.gave_up = g_trace.faults > 0;
+			return false;
+		}
+
+		count_fault(fault);
+
+		// Plugins that probe addresses cause the same fault over and over.
+		if (g_trace.shown >= kTraceShown || !g_trace.places.insert((uint64_t)fault.regs.r_rip).second) {
+			place_text(pid, (uint64_t)fault.regs.r_rip, true);
+			return g_trace.faults < kTraceFaults;
+		}
+		g_trace.shown++;
+		logf("trace: fault %d %ld ms after the start, %s: %s", g_trace.faults, now_ms() - g_trace.started_ms,
+			thread.c_str(), g_trace.what.c_str());
+		log_fault(pid, fault);
 		return true;
 	}
 
@@ -2716,7 +3093,8 @@ namespace {
 			if (asked_for)
 				return leave_stopped_game("done", 0);
 			if (!more) {
-				return leave_stopped_game(g_trace.gave_up ? "the plugin gave up by itself" : "leaving the game alone", signal);
+				return leave_stopped_game(g_trace.gave_up ? "the plugin gave up by itself, the console only sees that"
+					: "leaving the game alone", signal);
 			}
 			if (call_ptrace(PT_CONTINUE, g_trace.pid, (caddr_t)1, signal) != 0 && errno != ESRCH) {
 				return leave_stopped_game("the game did not run on", signal);
@@ -2732,8 +3110,9 @@ namespace {
 			return;
 
 		end.crash = g_trace.what;
-		end.crashed_in = g_trace.file;
-		end.fixed_address = g_trace.game > kPs4GameBase * 2 && !g_trace.file.empty() && g_trace.file != "eboot.bin" &&
+		end.crashed_in = file_name(g_trace.file.c_str());
+		end.wait_may_help = g_trace.address < 0x10000;
+		end.fixed_address = g_trace.game > kPs4GameBase * 2 && !end.crashed_in.empty() && end.crashed_in != "eboot.bin" &&
 			g_trace.address >= (uint64_t)kPs4GameBase && g_trace.address < (uint64_t)kPs4GameBase + 2 * kGameDataSize;
 	}
 
