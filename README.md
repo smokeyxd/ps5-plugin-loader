@@ -106,8 +106,10 @@ The PS5 puts it somewhere else at every start. kstuff turns that off up to 13.60
 on 14.xx (as of kstuff-ng 1.06), so those menus crash there no matter how long the delay
 is. With the verbose log on, ploader tells you if that's the reason.
 
-Two menus for GTA V 1.57 have a patch. It only works with these exact versions, any other
-one gets loaded without it:
+Two menus for GTA V 1.57 have a patch. These are compatibility patches only: they change
+the offsets in the menu so they line up with where the game actually sits, and touch no
+login, licence or check of any kind, so you still need your own copy and key. It only works
+with these exact versions, any other one gets loaded without it:
 
 | Menu | What ploader does |
 | --- | --- |
