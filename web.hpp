@@ -19,12 +19,16 @@
 PLOADER_ASSET("page", "web/page.html");
 PLOADER_ASSET("font_500", "web/barlow-500.woff2");
 PLOADER_ASSET("font_600", "web/barlow-600.woff2");
+PLOADER_ASSET("tile", "tile.elf");
 
 extern "C" {
 	extern const char ploader_web_page[], ploader_web_page_end[];
 	extern const char ploader_web_font_500[], ploader_web_font_500_end[];
 	extern const char ploader_web_font_600[], ploader_web_font_600_end[];
+	extern const char ploader_web_tile[], ploader_web_tile_end[];
 }
+
+#include "tile.hpp"
 
 namespace {
 
@@ -197,7 +201,9 @@ namespace {
 			",\"gameVersion\":" + json_text(game ? game->version : "") +
 			",\"last\":" + json_text(game ? "" : end_text(g_last_end)) +
 			",\"verbose\":" + (g_options.verbose ? "true" : "false") +
-			",\"unlock\":" + (g_options.unlock_code ? "true" : "false") + ",\"title\":" + json_text(only_title()) +
+			",\"unlock\":" + (g_options.unlock_code ? "true" : "false") +
+			",\"tile\":" + (g_options.tile ? "true" : "false") + ",\"tileNote\":" + json_text(tile_note()) +
+			",\"title\":" + json_text(only_title()) +
 			",\"warning\":" + json_text(g_warning) + ",\"plugins\":[";
 
 		for (size_t i = 0; i < g_plugins.size(); i++)
@@ -371,7 +377,7 @@ namespace {
 			return save_changes();
 		}
 
-		if (path == "/option" && (args["key"] == "verbose" || args["key"] == "unlock_code")) {
+		if (path == "/option" && (args["key"] == "verbose" || args["key"] == "unlock_code" || args["key"] == "tile")) {
 			if (g_loader_table.header_line < 0) {
 				g_lines.insert(g_lines.begin(), "[loader]");
 				if (!save_changes().empty())

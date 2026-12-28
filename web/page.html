@@ -81,6 +81,7 @@ li.open { background: var(--raise); margin-block: 6px }
 
 .more { padding: 2px 0 16px; display: grid; gap: 10px }
 .more p { color: var(--dim); font-size: 16px; line-height: 1.25; max-width: 32em }
+#tilenote { color: var(--text) }
 .wait { display: flex; align-items: center; gap: 4px }
 .wait button { width: 44px; height: 44px; border-radius: 8px; border: 2px solid var(--edge); font-size: 24px; line-height: 1 }
 .wait input { width: 58px; height: 44px; text-align: center; font-weight: 600; font-size: 21px; font-feature-settings: "tnum"; appearance: textfield }
@@ -141,6 +142,10 @@ footer span { color: var(--dim) }
 		<div class="line">
 			<div>Let menus change the game's code<p>Most menus need this. If one crashes the game, switch this off and restart the PS5.</p></div>
 			<div id="unlock"></div>
+		</div>
+		<div class="line">
+			<div>Tile on the PS5<p>Opens this page from the Media tab. Only works while ploader is running.</p><p id="tilenote"></p></div>
+			<div id="tile"></div>
 		</div>
 	</div>
 	<footer>
@@ -350,12 +355,14 @@ async function refresh() {
 
 	state = reply
 	show(headline(state), state.game ? state.game + (state.gameVersion ? ' ' + state.gameVersion : '') + ' is running' : 'Waiting for ' + (state.title || 'a game'))
-	for (const [id, key, label] of [['verbose', 'verbose', 'Verbose log'], ['unlock', 'unlock_code', "Let menus change the game's code"]]) {
+	for (const [id, key, label] of [['verbose', 'verbose', 'Verbose log'], ['unlock', 'unlock_code', "Let menus change the game's code"],
+		['tile', 'tile', 'Tile on the PS5']]) {
 		if ($(id).dataset.on === String(state[id])) continue
 		$(id).dataset.on = state[id]
 		$(id).replaceChildren(toggle(state[id], label, on => send('/option', { key, value: on })))
 	}
 	$('warn').textContent = state.warning && 'In the config file: ' + state.warning + '.'
+	$('tilenote').textContent = state.tileNote
 	$('about').textContent = state.version + ' on firmware ' + state.firmware
 	draw()
 }

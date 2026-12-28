@@ -13,7 +13,8 @@ supported, use [nexHEN](https://github.com/ItsJokerZz/nexHEN) for those.
 
 - Runs on 14.40 and 14.42.
 - Keeps running and loads your plugins every time the game starts.
-- Settings page for your phone on port 9411.
+- Settings page for your phone on port 9411, and a tile in the PS5's Media tab that opens
+  it on the TV.
 - Changes in `ploader.toml` count as soon as you save it, and new files in
   `/data/plugins/` get added to it (switched off).
 - Lets PS4 games change their own code on 14.xx if your kstuff only allows that for
@@ -28,10 +29,9 @@ supported, use [nexHEN](https://github.com/ItsJokerZz/nexHEN) for those.
 
 1. Put your plugins in `/data/plugins/`.
 2. Send `ploader.elf` to port 9021. The notification shows the address of the settings
-   page, like `http://192.168.1.20:9411`.
-3. Open it on your phone and switch your plugin on, or edit
-   `/data/plugins/ploader.toml`. Without a second device, open `http://127.0.0.1:9411`
-   in the PS5's browser.
+   page, like `http://192.168.1.20:9411`. The first time, it also adds the tile.
+3. Open that address on your phone or **Plugin Loader** in the PS5's Media tab, and switch
+   your plugin on. You can also edit `/data/plugins/ploader.toml`.
 4. Start the game.
 
 Sending `ploader.elf` again replaces the one that is running.
@@ -65,6 +65,7 @@ inject = false
 | `scan_existing` | `true` | Also load into a game that is already running. |
 | `add_new` | `true` | Add new files in `/data/plugins/` to the config, switched off. |
 | `web`, `web_port` | `true`, `9411` | The settings page. |
+| `tile` | `true` | The tile in the Media tab, `false` removes it. |
 | `debug_log` | `true` | Write `/data/plugins/ploader.log`. |
 | `verbose` | `false` | Also log what the PS5 reports, and trace crashes for two minutes after the load. |
 | `unlock_code` | `true` | On 14.00 and up, let PS4 games change their code if kstuff doesn't. Restart the PS5 after turning it off. |
@@ -94,6 +95,8 @@ from 1.0 to 2.0 still work, `ploader.ini` too.
 | Problem | Fix |
 | --- | --- |
 | No notification after sending it | Your firmware is newer than the SDK it was built with, [build it again](#building). |
+| The tile opens an error page | ploader isn't running, send `ploader.elf` again. |
+| The tile is missing | The settings page says why. ploader doesn't try again by itself: switch **Tile on the PS5** off and on. The same brings it back if you deleted it on the PS5. |
 | "The copy that is running is frozen" | Restart the PS5, then send `ploader.elf` again. |
 | Game freezes or closes | Try a longer delay, then `main_thread = false`. If it still does, turn on the verbose log, start the game again and use **Copy last run** on the settings page. |
 | Loads but nothing happens | Check that the menu's folder is in `/data` and that the menu is made for your game version. Then try a longer delay, then `full_data_access`. |
@@ -129,12 +132,21 @@ and key. They only work with these exact versions, any other one gets loaded wit
    to where the game was. With `main_thread = false` it starts a new thread for that.
 4. Read the result and give the game its normal privileges back.
 
+The tile is added by a second payload inside `ploader.elf`, which ploader hands to the ELF
+loader on port 9021. The PS5's installer can freeze the program that uses it, so it never
+runs in ploader itself: if something goes wrong there you only miss the tile, plugins still
+load. It waits until no game is running and the PS5 has been on for two minutes. Newer
+firmwares can only add everything in `/user/app` at once, so an app that is still waiting
+there turns up as well.
+
 Files created at runtime:
 
 ```text
 /data/plugins/ploader.toml  (config, if there is none yet)
 /data/plugins/ploader.log   (debug log)
 /data/plugins/ploader.lock  (single-instance lock)
+/data/plugins/.ploader/     (copies with corrected addresses, and what happened to the tile)
+/user/app/PLDR00001/        (the tile)
 ```
 
 ### Building
@@ -151,6 +163,8 @@ It uses the newest commit of the SDK, `ploader.elf` is at the bottom of the fini
 * [ploader](https://github.com/entity6/ps5-plugin-loader) by Entity6, the original
 * [etaHEN](https://github.com/LightningMods/etaHEN)
 * [elfldr](https://github.com/ps5-payload-dev/elfldr)
+* [PS5Upload](https://github.com/phantomptr/ps5upload) by phantomptr, where the idea for the
+  tile comes from
 * [Barlow](https://github.com/jpt/barlow), the font of the settings page (`web/OFL.txt`)
 
 Use at your own risk. For educational and homebrew purposes only.

@@ -232,6 +232,7 @@ namespace {
 		int expose_data = 1;
 		int web = 1;
 		int web_port = 9411;
+		int tile = 1;
 	};
 
 	struct ResolvedPlugin {
@@ -800,6 +801,8 @@ namespace {
 			read_switch(key, value, g_options.web);
 		else if (iequals(key, "web_port"))
 			read_number(key, value, 1024, 65535, g_options.web_port);
+		else if (iequals(key, "tile"))
+			read_switch(key, value, g_options.tile);
 		else
 			set_warning("unknown option " + key);
 	}
@@ -4308,6 +4311,7 @@ namespace {
 
 	void web_start();
 	void web_stop();
+	void tile_tick();
 
 	void look_for_new_plugins()
 	{
@@ -4375,6 +4379,7 @@ namespace {
 			if (now_ms() >= next_config) {
 				reload_if_changed();
 				look_for_new_plugins();
+				tile_tick();
 				next_config = now_ms() + kConfigCheckMs;
 			}
 
