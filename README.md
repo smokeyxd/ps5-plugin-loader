@@ -94,6 +94,7 @@ from 1.0 to 2.0 still work, `ploader.ini` too.
 | Problem | Fix |
 | --- | --- |
 | No notification after sending it | Your firmware is newer than the SDK it was built with, [build it again](#building). |
+| "The copy that is running is frozen" | Restart the PS5, then send `ploader.elf` again. |
 | Game freezes or closes | Try a longer delay, then `main_thread = false`. If it still does, turn on the verbose log, start the game again and use **Copy last run** on the settings page. |
 | Loads but nothing happens | Check that the menu's folder is in `/data` and that the menu is made for your game version. Then try a longer delay, then `full_data_access`. |
 | "The game cannot see the file" | Leave `expose_data` on and check the file name. |

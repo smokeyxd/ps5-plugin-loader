@@ -4197,6 +4197,13 @@ namespace {
 		return started != 0 && started <= st.st_mtime + 2;
 	}
 
+	bool wait_until_gone(pid_t pid, long ms)
+	{
+		for (long until = now_ms() + ms; process_is_alive(pid) && now_ms() < until;)
+			usleep(100000);
+		return !process_is_alive(pid);
+	}
+
 	bool take_over()
 	{
 		pid_t owner = read_lock_owner();
@@ -4207,8 +4214,15 @@ namespace {
 			logf("asking the running copy (pid %d) to stop", owner);
 			if (owner > 1)
 				kill(owner, SIGTERM);
-			for (int i = 0; i < 100 && process_is_alive(owner); i++)
-				usleep(100000);
+			if (!wait_until_gone(owner, 10000)) {
+				// It can be busy with a game for up to 30 s, and killing it then closes the game.
+				notify("Waiting for the running copy to stop");
+				if (!wait_until_gone(owner, kStopWaitMs - 5000) && read_lock_owner() == owner) {
+					logf("it does not react, closing it by force");
+					kill(owner, SIGKILL);
+					wait_until_gone(owner, 3000);
+				}
+			}
 			if (process_is_alive(owner) || !grab_lock()) {
 				logf("the running copy does not stop");
 				return false;
@@ -4414,7 +4428,7 @@ int main()
 	log_header();
 
 	if (!take_over()) {
-		notify("Could not start: another copy is running and does not stop");
+		notify("Could not start: the copy that is running is frozen. Restart the PS5");
 		return 0;
 	}
 
