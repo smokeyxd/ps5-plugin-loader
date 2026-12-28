@@ -106,6 +106,12 @@ footer span { color: var(--dim) }
 	h1 { font-size: clamp(56px, 6.6vw, 104px) }
 	main { padding: 32px 40px; max-width: 620px }
 }
+/* The PS5's own browser: read from the couch, and the D-pad moves its pointer from button to button */
+.tv main { zoom: 1.25 }
+.tv #why, .tv #game { font-size: 24px }
+.tv #act { font-size: 24px; padding: 6px 28px }
+.tv button:hover, .tv a:hover, .tv input:hover { outline: 3px solid currentColor; outline-offset: 3px }
+.tv #copy { display: none }
 @media (prefers-reduced-motion: reduce) { *, ::before, ::after { transition: none !important } }
 </style>
 </head>
@@ -151,6 +157,9 @@ let due = null
 let undo = null
 let editing = 0
 let stopped = false
+
+const tv = /PlayStation/.test(navigator.userAgent)
+if (tv) document.body.classList.add('tv')
 
 const base = p => p.name.replace(/^.*\//, '').replace(/\.s?prx$/i, '')
 const time = s => s < 100 ? s + ' s' : Math.floor(s / 60) + ' min' + (s % 60 ? ' ' + s % 60 + ' s' : '')
@@ -336,7 +345,8 @@ async function refresh() {
 	if (stopped) return
 	const reply = await fetch('/state').then(r => r.json()).catch(() => null)
 	if (stopped) return
-	if (!reply) return show({ light: 'lost', say: 'The PS5 does not answer', why: 'Is it on, and is ploader still running?' }, 'No connection')
+	if (!reply) return show(tv ? { light: 'lost', say: 'ploader does not answer', why: 'Is it still running?' }
+		: { light: 'lost', say: 'The PS5 does not answer', why: 'Is it on, and is ploader still running?' }, 'No connection')
 
 	state = reply
 	show(headline(state), state.game ? state.game + (state.gameVersion ? ' ' + state.gameVersion : '') + ' is running' : 'Waiting for ' + (state.title || 'a game'))
@@ -394,8 +404,8 @@ $('copy').onclick = event => {
 	else location.href = '/log?last'
 }
 
-sure('clear', 'Tap again to clear', async button => { if (await send('/clear')) answer(button, 'Cleared') })
-sure('stop', 'Tap again to stop', async () => {
+sure('clear', (tv ? 'Press' : 'Tap') + ' again to clear', async button => { if (await send('/clear')) answer(button, 'Cleared') })
+sure('stop', (tv ? 'Press' : 'Tap') + ' again to stop', async () => {
 	await send('/stop')
 	stopped = true
 	document.querySelector('main').hidden = true
