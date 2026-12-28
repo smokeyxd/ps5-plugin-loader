@@ -30,7 +30,8 @@ supported, use [nexHEN](https://github.com/ItsJokerZz/nexHEN) for those.
 2. Send `ploader.elf` to port 9021. The notification shows the address of the settings
    page, like `http://192.168.1.20:9411`.
 3. Open it on your phone and switch your plugin on, or edit
-   `/data/plugins/ploader.toml`.
+   `/data/plugins/ploader.toml`. Without a second device, open `http://127.0.0.1:9411`
+   in the PS5's browser.
 4. Start the game.
 
 Sending `ploader.elf` again replaces the one that is running.
