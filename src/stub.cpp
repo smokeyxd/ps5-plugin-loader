@@ -6,12 +6,12 @@
 #include "watch.hpp"
 
 constexpr intptr_t kStubPage = 0x4000;
-constexpr intptr_t kStubRegionSize = kStubPage * 2;
 constexpr uint64_t kContextMagic = 0x3172656461306c70ULL;
 constexpr uint32_t kFlagNewThread = 1;
 constexpr uint64_t kThreadStackSize = 1024 * 1024;
 constexpr long kArmWaitMs = 20000;
 constexpr long kStubLoadWaitMs = 120000;
+constexpr long kStopHeldLoadMs = 10000;
 constexpr int kAttachAttempts = 40;
 constexpr int kQuietAttempts = 15;
 
@@ -47,9 +47,10 @@ struct LoadContext
     uint32_t flags;
     uint64_t stack_size;
     uint64_t magic;
-    uint64_t reserved;
+    uint64_t stack; // for a blocking plugin, 0 = the game's own
     char symbol[0x20];
     char path[0x100];
+    uint64_t frame;
 };
 
 static_assert(offsetof(LoadContext, resume) == 0x00, "stub layout");
@@ -67,13 +68,17 @@ static_assert(offsetof(LoadContext, attr) == 0x58, "stub layout");
 static_assert(offsetof(LoadContext, state) == 0x60, "stub layout");
 static_assert(offsetof(LoadContext, flags) == 0x64, "stub layout");
 static_assert(offsetof(LoadContext, stack_size) == 0x68, "stub layout");
+static_assert(offsetof(LoadContext, stack) == 0x78, "stub layout");
 static_assert(offsetof(LoadContext, symbol) == 0x80, "stub layout");
 static_assert(offsetof(LoadContext, path) == 0xa0, "stub layout");
+static_assert(offsetof(LoadContext, frame) == 0x1a0, "stub layout");
 static_assert(sizeof(LoadContext) <= kStubPage, "stub layout");
+static_assert(kStubPage * 2 == kRegionSize, "stub layout");
 
 extern "C" {
 extern const uint8_t ploader_stub[];
 extern const uint8_t ploader_stub_enter[];
+extern const uint8_t ploader_stub_leave[];
 extern const uint8_t ploader_stub_end[];
 }
 
@@ -84,7 +89,7 @@ __asm__(R"(
     .intel_syntax noprefix
     .pushsection .rodata.ploader_stub, "a", @progbits
     .balign 16
-    .globl ploader_stub, ploader_stub_enter, ploader_stub_end
+    .globl ploader_stub, ploader_stub_enter, ploader_stub_leave, ploader_stub_end
 
 ploader_stub:
 .Lploader_stub:
@@ -124,6 +129,7 @@ ploader_stub_enter:
     cld
     mov     rbp, rsp
     lea     rbx, [rip + .Lploader_stub + 0x4000]
+    mov     [rbx + 0x1a0], rbp
 
     # xsave area: 512 legacy + 64 header + 256 AVX
     sub     rsp, 0x340
@@ -148,6 +154,9 @@ ploader_stub_enter:
     test    dword ptr [rbx + 0x64], 1
     jnz     .Lnew_thread
     mov     rdi, rbx
+    mov     rax, [rbx + 0x78]
+    test    rax, rax
+    cmovnz  rsp, rax
     call    .Lload
     jmp     .Lleave
 
@@ -181,6 +190,17 @@ ploader_stub_enter:
     jmp     .Lcreate
 .Lcreated:
     mov     [rbx + 0x48], rax
+    jmp     .Lleave
+
+    # ploader sends the thread here if a blocking plugin crashed or never came back. It
+    # can be in a system call as well, so there are the same two bytes in front.
+    jmp     .Lgive_up
+ploader_stub_leave:
+.Lgive_up:
+    lea     rbx, [rip + .Lploader_stub + 0x4000]
+    mov     rbp, [rbx + 0x1a0]
+    lea     r12, [rbp - 0x340]
+    and     r12, -64
 
 .Lleave:
     mov     eax, 7
@@ -279,10 +299,15 @@ static bool is_quiet_moment(pid_t pid, const struct reg& regs)
 }
 
 // 0: not possible right now, -1: the game refused.
-static intptr_t map_region(pid_t pid)
+static intptr_t map_region(pid_t pid, bool blocking)
 {
+    GameMemory& memory = game_memory(pid);
     struct reg regs;
     bool pending = false;
+    bool first = !memory.next;
+
+    if (memory.left > 0)
+        return remote_new_region(pid);
 
     if (call_ptrace(PT_GETREGS, stopped_thread(pid), (caddr_t)&regs, 0) != 0)
         return 0;
@@ -290,7 +315,9 @@ static intptr_t map_region(pid_t pid)
     if (pending)
         return 0;
 
-    intptr_t region = remote_new_region(pid, kStubRegionSize);
+    intptr_t region = remote_new_region(pid);
+    if (region && first && blocking)
+        memory.stack = remote_map(pid, kHeldStackSize);
     return region ? region : -1;
 }
 
@@ -304,11 +331,12 @@ static bool place_stub(pid_t pid, pid_t thread, struct reg regs, intptr_t region
 
     return remote_write(pid, ploader_stub, region, (size_t)(ploader_stub_end - ploader_stub)) == 0 &&
            remote_write(pid, &context, region + kStubPage, sizeof(context)) == 0 &&
-           kernel_mprotect(pid, region, kStubRegionSize, PROT_READ | PROT_WRITE | PROT_EXEC) == 0 &&
+           kernel_mprotect(pid, region, kRegionSize, PROT_READ | PROT_WRITE | PROT_EXEC) == 0 &&
            call_ptrace(PT_SETREGS, thread, (caddr_t)&regs, 0) == 0;
 }
 
-static intptr_t arm_stub(pid_t pid, LoadContext context, bool& gone)
+// With "held" the game stays attached and stopped, that's for blocking plugins.
+static intptr_t arm_stub(pid_t pid, LoadContext context, bool& gone, pid_t* held = nullptr)
 {
     intptr_t region = 0;
     struct reg regs = {};
@@ -329,9 +357,12 @@ static intptr_t arm_stub(pid_t pid, LoadContext context, bool& gone)
             return 0;
 
         if (!region)
-            region = map_region(pid);
+            region = map_region(pid, held != nullptr);
         if (region > 0)
         {
+            if (held && game_memory(pid).stack)
+                context.stack = (uint64_t)(game_memory(pid).stack + kHeldStackSize);
+
             // All threads ran during that call, so the main thread has moved since
             // the attach.
             thread = main_thread_of(pid);
@@ -340,7 +371,9 @@ static intptr_t arm_stub(pid_t pid, LoadContext context, bool& gone)
                 armed = place_stub(pid, thread, regs, region, context);
         }
 
-        if (armed && g_options.verbose && g_options.debug_log)
+        if (armed && held)
+            *held = thread;
+        else if (armed && g_options.verbose && g_options.debug_log)
             trace_start(pid);
         else
             remote_detach(pid);
@@ -358,33 +391,38 @@ static intptr_t arm_stub(pid_t pid, LoadContext context, bool& gone)
     return region;
 }
 
+// A finished one gets read again: the first copy can have the new state with the old result.
+static bool read_context(pid_t pid, intptr_t region, LoadContext& context, long started)
+{
+    for (;;)
+    {
+        LoadContext seen = {};
+        uint32_t before = context.state;
+
+        if (remote_read_running(pid, region + kStubPage, &seen, sizeof(seen)) != 0 || seen.magic != kContextMagic)
+            return false;
+        context = seen;
+        if (context.state == before)
+            return true;
+        logf("stub: %s after %ld ms",
+             context.state == kStateLoading ? "loading the module" : context.state == kStateEntry ? "in plugin_load"
+                                                                                                  : "done",
+             now_ms() - started);
+    }
+}
+
 static bool follow_stub(pid_t pid, intptr_t region, LoadContext& context, bool& finished)
 {
     long started = now_ms();
-    uint32_t state = kStateArmed;
 
     finished = false;
     for (;;)
     {
-        LoadContext seen = {};
-
-        if (remote_read_running(pid, region + kStubPage, &seen, sizeof(seen)) == 0 &&
-            seen.magic == kContextMagic)
+        if (read_context(pid, region, context, started))
         {
-            context = seen;
-
-            if (context.state != state)
-            {
-                state = context.state;
-                logf("stub: %s after %ld ms",
-                     state == kStateLoading ? "loading the module" : state == kStateEntry ? "in plugin_load"
-                                                                                          : "done",
-                     now_ms() - started);
-            }
-
             bool no_thread = (context.flags & kFlagNewThread) && context.create_result != 0 &&
                              context.create_result != INT64_MIN;
-            if (state == kStateDone || no_thread)
+            if (context.state == kStateDone || no_thread)
             {
                 finished = true;
                 return true;
@@ -396,18 +434,96 @@ static bool follow_stub(pid_t pid, intptr_t region, LoadContext& context, bool& 
             return false;
 
         long elapsed = now_ms() - started;
-        if (elapsed > (state == kStateArmed ? kArmWaitMs : kStubLoadWaitMs) || g_stop)
+        if (elapsed > (context.state == kStateArmed ? kArmWaitMs : kStubLoadWaitMs) || g_stop)
             return true;
         idle(is_tracing() ? 5 : 25);
     }
 }
 
-static LoadContext new_context(pid_t pid, const ResolvedPlugin& plugin)
+// For a blocking plugin, ploader stays attached until it has loaded. If it crashes or never
+// comes back, the main thread gets sent back and the game goes on without the plugin.
+static bool follow_held_stub(pid_t pid, pid_t thread, intptr_t region, LoadContext& context, bool& finished, bool& crashed)
+{
+    long started = now_ms();
+    long until = started + kBlockingLoadWaitMs;
+    long idle_ms = 0;
+
+    finished = false;
+    crashed = false;
+    call_ptrace(PT_CONTINUE, pid, (caddr_t)1, 0);
+    for (;;)
+    {
+        int status = 0;
+        int stopped = wait_for_stop(pid, &status, 5);
+
+        if (stopped < 0 || (stopped > 0 && !WIFSTOPPED(status)))
+        {
+            // The PS5 takes a moment to clear the closed game away.
+            for (int i = 0; i < 50 && process_is_alive(pid); i++)
+                idle(20);
+            return false;
+        }
+
+        read_context(pid, region, context, started);
+        crashed = stopped > 0 && context.state == kStateLoading && thread_crashed(pid, thread, status);
+        if (crashed)
+        {
+            logf_sev(LogSeverity::Warn, "stub: the plugin crashed with signal %d after %ld ms", WSTOPSIG(status), now_ms() - started);
+            break;
+        }
+
+        // Any other signal is the game's own business and has to reach it, some engines
+        // pause their threads that way.
+        if (stopped > 0)
+            call_ptrace(PT_CONTINUE, pid, (caddr_t)1, signal_to_pass(status));
+
+        // A game that ploader leaves with a hanging main thread stays frozen.
+        if (g_stop)
+            until = std::min(until, now_ms() + kStopHeldLoadMs);
+        if (context.state == kStateDone || now_ms() >= until || (context.state == kStateArmed && now_ms() - started > kArmWaitMs))
+            break;
+
+        // The settings page, but not after every signal, there can be thousands.
+        if (stopped == 0 || now_ms() >= idle_ms)
+        {
+            watch_tick();
+            idle(stopped == 0 ? 5 : 1);
+            idle_ms = now_ms() + 50;
+        }
+    }
+
+    if (!crashed)
+    {
+        remote_stop(pid);
+        read_context(pid, region, context, started);
+        finished = context.state == kStateDone;
+        if (!process_is_alive(pid))
+            return finished;
+    }
+
+    if (crashed || context.state == kStateLoading)
+    {
+        struct reg regs;
+
+        if (call_ptrace(PT_GETREGS, thread, (caddr_t)&regs, 0) == 0)
+        {
+            regs.r_rip = (uint64_t)(region + (ploader_stub_leave - ploader_stub));
+            call_ptrace(PT_SETREGS, thread, (caddr_t)&regs, 0);
+        }
+    }
+    if (finished && g_options.verbose && g_options.debug_log)
+        trace_start(pid);
+    else
+        remote_detach(pid);
+    return true;
+}
+
+static LoadContext new_context(pid_t pid, bool new_thread)
 {
     LoadContext context = {};
 
     context.pthread_create = remote_resolve_nid(pid, kNidPthreadCreate);
-    if (!plugin.main_thread)
+    if (new_thread)
     {
         context.flags = kFlagNewThread;
         context.create_result = INT64_MIN;
@@ -432,7 +548,7 @@ void call_plugin_load(pid_t pid, const ResolvedPlugin& plugin, LoadReport& repor
         return;
     logf("calling plugin_load at %#lx", (unsigned long)entry);
 
-    LoadContext context = new_context(pid, plugin);
+    LoadContext context = new_context(pid, !plugin.main_thread);
     context.entry = (uint64_t)entry;
     intptr_t region = arm_stub(pid, context, gone);
 
@@ -450,7 +566,7 @@ void call_plugin_load(pid_t pid, const ResolvedPlugin& plugin, LoadReport& repor
 LoadReport load_with_stub(pid_t pid, const ResolvedPlugin& plugin)
 {
     LoadReport report;
-    LoadContext context = new_context(pid, plugin);
+    LoadContext context = new_context(pid, !plugin.main_thread && !plugin.blocking);
 
     context.load_start_module = remote_resolve_nid(pid, kNidLoadStartModule);
     if (!context.load_start_module || !context.pthread_create)
@@ -465,13 +581,15 @@ LoadReport load_with_stub(pid_t pid, const ResolvedPlugin& plugin)
         return report;
     }
 
-    if (plugin.call_entry)
+    // A blocking plugin only has to load while the game waits, plugin_load comes after that.
+    if (plugin.call_entry && !plugin.blocking)
         context.find_symbol = remote_resolve(pid, "sceKernelDlsym");
     strlcpy(context.symbol, "plugin_load", sizeof(context.symbol));
     strlcpy(context.path, plugin.path.c_str(), sizeof(context.path));
 
     bool gone = false;
-    intptr_t region = arm_stub(pid, context, gone);
+    pid_t held = -1;
+    intptr_t region = arm_stub(pid, context, gone, plugin.blocking ? &held : nullptr);
     if (!region)
     {
         report.result = gone ? LoadResult::Failed : LoadResult::Again;
@@ -480,9 +598,26 @@ LoadReport load_with_stub(pid_t pid, const ResolvedPlugin& plugin)
     }
 
     bool finished = false;
-    if (!follow_stub(pid, region, context, finished))
+    bool crashed = false;
+    if (!(plugin.blocking ? follow_held_stub(pid, held, region, context, finished, crashed)
+                          : follow_stub(pid, region, context, finished)))
     {
         report.note = "the game closed while the plugin was starting";
+        return report;
+    }
+
+    if (crashed)
+    {
+        uint32_t handle = 0;
+        if (find_module_handle(pid, plugin.path, handle) != 0)
+            report.result = LoadResult::Refused;
+        report.note = "it crashed while it was starting";
+        return report;
+    }
+    if (plugin.blocking && context.state == kStateLoading)
+    {
+        game_memory(pid).stack = 0; // what it started may still use that one
+        report.note = "it did not finish starting";
         return report;
     }
 

@@ -24,8 +24,7 @@ you, there's [nexHEN](https://github.com/ItsJokerZz/nexHEN).
 - Unmounts `/data` when the game closes.
 - The log says why a plugin didn't load, and with the verbose log on also why the game
   crashed.
-- Fixes `blocking = true`. The original loads the plugin with a misaligned stack there,
-  which can crash the game.
+- `blocking = true` also works with plugins that have their own crash handler, like Synapse.
 
 ## Usage
 

@@ -94,9 +94,9 @@ constexpr intptr_t kPs4GameBase = 0x400000;
 constexpr uint64_t kGameDataSize = 64 * 1024 * 1024;
 
 constexpr intptr_t kRegionBlock = 0x4000;
-constexpr intptr_t kRegionSize = 0x10000;
-constexpr intptr_t kRegionStub = 0x0100;
-constexpr intptr_t kRegionContext = 0x4000;
+constexpr intptr_t kRegionSize = 0x8000;
+constexpr int kRegionCount = 16;
+constexpr intptr_t kHeldStackSize = 0x100000;
 
 constexpr int kMaxPluginsPerTitle = 32;
 constexpr int kMaxTrackedTargets = 256;
