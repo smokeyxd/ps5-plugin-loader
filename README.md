@@ -13,7 +13,6 @@ you, there's [nexHEN](https://github.com/ItsJokerZz/nexHEN).
 
 ## What's different
 
-- Keeps running and loads your plugins every time the game starts.
 - Settings page for your phone on port 9411, and a tile in the PS5's Media tab that opens
   it on the TV.
 - Changes in `ploader.toml` count as soon as you save it, and new files in
@@ -31,8 +30,10 @@ you, there's [nexHEN](https://github.com/ItsJokerZz/nexHEN).
 ## Usage
 
 1. Put your plugins in `/data/plugins/`.
-2. Send `ploader.elf` to port 9021. The notification shows the address of the settings
-   page, like `http://192.168.1.20:9411`. The first time, it also adds the tile.
+2. Get `ploader.elf` from the
+   [releases](https://github.com/smokeyxd/ps5-plugin-loader/releases) and send it to port
+   9021. The notification shows the address of the settings page, like
+   `http://192.168.1.20:9411`. The first time, it also adds the tile.
 3. Open that address on your phone or **Plugin Loader** in the PS5's Media tab, and switch
    your plugin on. You can also edit `/data/plugins/ploader.toml`.
 4. Start the game.
