@@ -1,17 +1,18 @@
 # Plugin Loader Enhanced
 
 Fork of [ploader by Entity6](https://github.com/entity6/ps5-plugin-loader), a PRX/SPRX
-injector for PS5, with 14.42 support and some fixes and extras I wanted.
+injector for PS5, with some fixes and extras I wanted. Since 3.0 it's built on the
+original's 2.1.1, so PS5 games are in as well. Runs on 14.40 and 14.42.
 
 **Status:** works on **`CUSAxxxxx`** titles. Tested on my PS5 on 14.42 with GTA V 1.57
-(`CUSA00411`) in single player with Zyrow and Synapse 1.9. **`PPSAxxxxx`** titles are not
-supported, use [nexHEN](https://github.com/ItsJokerZz/nexHEN) for those.
+(`CUSA00411`) in single player with Zyrow, Synapse 1.9 and Cyprus. **`PPSAxxxxx`** titles
+use the original's code as it is, I haven't tried one on 14.42 yet. If that doesn't work for
+you, there's [nexHEN](https://github.com/ItsJokerZz/nexHEN).
 
 ---
 
 ## What's different
 
-- Runs on 14.40 and 14.42.
 - Keeps running and loads your plugins every time the game starts.
 - Settings page for your phone on port 9411, and a tile in the PS5's Media tab that opens
   it on the TV.
@@ -24,6 +25,8 @@ supported, use [nexHEN](https://github.com/ItsJokerZz/nexHEN) for those.
 - Unmounts `/data` when the game closes.
 - The log says why a plugin didn't load, and with the verbose log on also why the game
   crashed.
+- Fixes `blocking = true`. The original loads the plugin with a misaligned stack there,
+  which can crash the game.
 
 ## Usage
 
@@ -35,6 +38,9 @@ supported, use [nexHEN](https://github.com/ItsJokerZz/nexHEN) for those.
 4. Start the game.
 
 Sending `ploader.elf` again replaces the one that is running.
+
+PS4 games (`CUSAxxxxx`) take `.sprx` and `.prx` files, PS5 games (`PPSAxxxxx`) only raw
+`.prx` files.
 
 > The settings page has no password, anyone on your network can open it. `web = false`
 > turns it off.
@@ -80,13 +86,15 @@ inject = false
 | `inject` | `true` | `false` skips the plugin. |
 | `delay_s` or `delay_ms` | 1 second | Delay after the game starts, up to an hour. |
 | `main_thread` | `true` | Load on the game's main thread, `false` uses a new one. |
+| `blocking` | `false` | Hold the game until the plugin has loaded, for plugins that have to hook something right at the start. With this on, `delay_ms` can be under a second. |
 | `plugin_load` | `true` | Call the plugin's `plugin_load`. |
 | `full_data_access` | `false` | Let the game read and write all of `/data`, not only the folders the plugin mentions. |
 | `keep_privileges` | `false` | Keep the game's raised capabilities after the load. |
 | `fix_addresses` | `true` | Patch Synapse and Cyprus on 14.xx, `false` leaves them as they are. |
 
-All of these except `path` also work under `[loader]`, for every plugin at once. Configs
-from 1.0 to 2.0 still work, `ploader.ini` too.
+All of these except `path` also work under `[loader]`, for every plugin at once. PS5 games
+only use `path`, `title`, `inject`, the delay and `full_data_access`. Configs from the
+original and from my older versions still work, `ploader.ini` too.
 
 ---
 
@@ -102,6 +110,7 @@ from 1.0 to 2.0 still work, `ploader.ini` too.
 | Loads but nothing happens | Check that the menu's folder is in `/data` and that the menu is made for your game version. Then try a longer delay, then `full_data_access`. |
 | "The game cannot see the file" | Leave `expose_data` on and check the file name. |
 | "Not a plugin this game can use" | The file is for another console or isn't signed. |
+| "Waiting for the game to read the controller" | That's how plugins get into PS5 games. It should only take a moment once the game is up. |
 | "... did not follow" | The plugin is only a starter that loads the real menu from `/data`, and that file didn't get loaded. |
 
 ## Menus that crash on 14.xx
@@ -129,8 +138,12 @@ and key. They only work with these exact versions, any other one gets loaded wit
 2. **Expose `/data`:** mount it into the game's sandbox with `nullfs`.
 3. **Inject:** pause the game, point the main thread at a small stub and let go. The stub
    saves every register, calls `sceKernelLoadStartModule` and `plugin_load`, and goes back
-   to where the game was. With `main_thread = false` it starts a new thread for that.
+   to where the game was. With `main_thread = false` it starts a new thread for that. With
+   `blocking = true` ploader stays attached until the load is done.
 4. Read the result and give the game its normal privileges back.
+
+PS5 games refuse to be paused. There the original hooks the game's controller calls and maps
+the plugin into the game by hand, the next time the game reads the controller.
 
 The tile is added by a second payload inside `ploader.elf`, which ploader hands to the ELF
 loader on port 9021. The PS5's installer can freeze the program that uses it, so it never
@@ -138,6 +151,11 @@ runs in ploader itself: if something goes wrong there you only miss the tile, pl
 load. It waits until no game is running and the PS5 has been on for two minutes. Newer
 firmwares can only add everything in `/user/app` at once, so an app that is still waiting
 there turns up as well.
+
+The code is the original's `src/`, with my fixes in it. What the original doesn't have is in
+files of its own: `stub` (loading on the main thread), `settings` (changing the config),
+`web` and `tile`, `unlock` (code changes on 14.xx), `menus` and `addresses` (the patches),
+and `plugin`, `report`, `watch` and `trace` for the checks and the log.
 
 Files created at runtime:
 

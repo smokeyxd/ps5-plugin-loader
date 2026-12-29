@@ -4,31 +4,37 @@ else
     $(error PS5_PAYLOAD_SDK is undefined)
 endif
 
-ELF     := ploader.elf
-SOURCES := main.cpp
-HEADERS := stub.hpp web.hpp tile.hpp addresses.hpp $(wildcard web/*)
-TILE    := tile.elf
-VERSION := 2.9.0
+VERSION := 3.0.0
 
 # The SDK commit, only shown in the log: make SDK=dfcd88c
 SDK     ?= unknown
 
-CXXFLAGS += -std=c++17 -Wall -Wextra -O2
+ELF     := ploader.elf
+SOURCES := src/main.cpp src/common.cpp src/config.cpp src/process.cpp \
+           src/deps.cpp src/remote.cpp src/sandbox.cpp src/target.cpp \
+           src/cusa.cpp src/ppsa.cpp src/service.cpp src/padhook.cpp \
+           src/padhook_mem.cpp src/padhook_module.cpp src/padhook_stage.cpp \
+           src/padhook_stub.cpp src/padhook_loader.cpp \
+           src/util.cpp src/settings.cpp src/plugin.cpp src/stub.cpp \
+           src/unlock.cpp src/menus.cpp src/watch.cpp src/trace.cpp \
+           src/report.cpp src/web.cpp src/tile.cpp
+CXXFLAGS += -std=c++17 -Wall -Wextra -O2 -g
 CXXFLAGS += -DPLOADER_VERSION='"$(VERSION)"' -DPLOADER_SDK='"$(SDK)"'
 LDFLAGS  +=
 
-# The installer can freeze if the others aren't loaded before it, so keep the order.
+# Adds the tile and ends up inside $(ELF). The PS5's installer can freeze if the other
+# libraries aren't loaded before it, so keep the order.
+TILE      := tile.elf
 TILE_LIBS := -Wl,--no-as-needed -lSceSystemService -lSceUserService -lSceIpmi -lSceAppInstUtil
 
 all: $(ELF)
 
-$(ELF): $(SOURCES) $(HEADERS) $(TILE) Makefile
+$(ELF): $(SOURCES) $(wildcard src/*.hpp web/*) $(TILE) Makefile
 	$(CXX) $(CXXFLAGS) -o $@ $(SOURCES) $(LDFLAGS)
 	$(STRIP) $@
 
-# Ends up inside $(ELF).
-$(TILE): tile.cpp web/icon0.png Makefile
-	$(CXX) $(CXXFLAGS) -o $@ tile.cpp $(TILE_LIBS)
+$(TILE): tile/main.cpp tile/icon0.png Makefile
+	$(CXX) $(CXXFLAGS) -o $@ tile/main.cpp $(TILE_LIBS)
 	$(STRIP) $@
 
 clean:
