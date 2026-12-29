@@ -24,6 +24,8 @@ constexpr size_t kMaxClients = 16;
 constexpr size_t kMaxRequest = 8192;
 constexpr long kClientWaitMs = 10000;
 constexpr long kLogTail = 256 * 1024;
+constexpr size_t kLogPiece = 32 * 1024;
+constexpr long kLogWaitMs = 120000; // a phone can ask first whether to save it
 constexpr const char* kTitleHelp = "A title ID is four letters and five digits, like CUSA00411.";
 
 struct WebClient
@@ -31,6 +33,10 @@ struct WebClient
     int fd = -1;
     long since_ms = 0;
     std::string in;
+    // Only while the full log goes out, see web_send().
+    int file = -1;
+    off_t left = 0;
+    std::string out;
 };
 
 struct WebAsset
@@ -51,6 +57,13 @@ static const WebAsset kWebAssets[] = {
 static int g_web_socket = -1;
 static int g_web_port = 0;
 static std::vector<WebClient> g_web_clients;
+
+static void close_client(const WebClient& client)
+{
+    if (client.file >= 0)
+        close(client.file);
+    close(client.fd);
+}
 
 std::string web_address()
 {
@@ -76,8 +89,8 @@ std::string web_address()
 
 void web_stop()
 {
-    for (WebClient& client : g_web_clients)
-        close(client.fd);
+    for (const WebClient& client : g_web_clients)
+        close_client(client);
     g_web_clients.clear();
     if (g_web_socket >= 0)
         close(g_web_socket);
@@ -239,12 +252,17 @@ static void send_all(int fd, const char* data, size_t size)
     }
 }
 
+static std::string answer_head(const char* status, const char* type, const char* cache, size_t size, const char* more = "")
+{
+    return format("HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                  "Cache-Control: %s\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
+                  "%sConnection: close\r\n\r\n",
+                  status, type, size, cache, more);
+}
+
 static void respond(int fd, const char* status, const char* type, const char* cache, const char* body, size_t size)
 {
-    std::string head = format("HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
-                              "Cache-Control: %s\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
-                              "Connection: close\r\n\r\n",
-                              status, type, size, cache);
+    std::string head = answer_head(status, type, cache, size);
 
     send_all(fd, head.data(), head.size());
     send_all(fd, body, size);
@@ -477,8 +495,29 @@ static std::string last_run()
     return text.substr(session, setup_end - session) + text.substr(game, end - game);
 }
 
-static bool serve(int fd, const std::string& request)
+// It can be several megabytes, so it goes out in pieces between everything else.
+static void send_full_log(WebClient& client)
 {
+    struct stat info = {};
+    int file = open(kLogPath, O_RDONLY);
+
+    if (file < 0 || fstat(file, &info) != 0 || info.st_size == 0)
+    {
+        if (file >= 0)
+            close(file);
+        respond(client.fd, "200 OK", "The log is empty.");
+        return;
+    }
+    client.file = file;
+    client.left = info.st_size;
+    client.out = answer_head("200 OK", "text/plain; charset=utf-8", "no-store", (size_t)info.st_size,
+                             "Content-Disposition: attachment; filename=\"ploader.log\"\r\n");
+}
+
+static bool serve(WebClient& client)
+{
+    int fd = client.fd;
+    const std::string& request = client.in;
     std::string line = request.substr(0, request.find("\r\n"));
     size_t first = line.find(' ');
     size_t second = line.find(' ', first + 1);
@@ -513,6 +552,8 @@ static bool serve(int fd, const std::string& request)
         }
         if (path == "/state")
             respond(fd, "200 OK", state_json(), "application/json");
+        else if (path == "/log" && query == "full")
+            send_full_log(client);
         else if (path == "/log")
             respond(fd, "200 OK", query == "last" ? last_run() : log_tail());
         else
@@ -550,8 +591,31 @@ static bool web_read(WebClient& client, bool& changed)
     if (client.in.find("\r\n\r\n") == std::string::npos)
         return client.in.size() < kMaxRequest;
 
-    changed = serve(client.fd, client.in) || changed;
-    return false;
+    changed = serve(client) || changed;
+    return client.file >= 0;
+}
+
+static bool web_send(WebClient& client)
+{
+    if (client.out.empty())
+    {
+        client.out.resize(std::min((size_t)client.left, kLogPiece));
+        ssize_t size = read(client.file, &client.out[0], client.out.size());
+
+        // Somebody can clear the log in the meantime.
+        if (size <= 0)
+            return false;
+        client.out.resize((size_t)size);
+        client.left -= size;
+    }
+
+    ssize_t sent = send(client.fd, client.out.data(), client.out.size(), 0);
+    if (sent < 0)
+        return (errno == EAGAIN || errno == EINTR) && now_ms() - client.since_ms < kLogWaitMs;
+
+    client.since_ms = now_ms();
+    client.out.erase(0, (size_t)sent);
+    return client.left > 0 || !client.out.empty();
 }
 
 bool web_wait(long ms)
@@ -561,7 +625,7 @@ bool web_wait(long ms)
     if (g_web_socket >= 0)
         waiting.push_back({g_web_socket, POLLIN, 0});
     for (const WebClient& client : g_web_clients)
-        waiting.push_back({client.fd, POLLIN, 0});
+        waiting.push_back({client.fd, (short)(client.file < 0 ? POLLIN : POLLOUT), 0});
 
     int events = poll(waiting.data(), (nfds_t)waiting.size(), (int)ms);
     if (g_web_socket < 0 || (events <= 0 && g_web_clients.empty()))
@@ -584,12 +648,13 @@ bool web_wait(long ms)
     bool changed = false;
     for (size_t i = 0; i < g_web_clients.size();)
     {
-        if (web_read(g_web_clients[i], changed))
+        WebClient& client = g_web_clients[i];
+        if (client.file < 0 ? web_read(client, changed) : web_send(client))
         {
             i++;
             continue;
         }
-        close(g_web_clients[i].fd);
+        close_client(client);
         g_web_clients.erase(g_web_clients.begin() + (long)i);
     }
     return changed;

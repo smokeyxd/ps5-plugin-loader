@@ -106,7 +106,7 @@ original and from my older versions still work, `ploader.ini` too.
 | The tile opens an error page | ploader isn't running, send `ploader.elf` again. |
 | The tile is missing | The settings page says why. ploader doesn't try again by itself: switch **Tile on the PS5** off and on. The same brings it back if you deleted it on the PS5. |
 | "The copy that is running is frozen" | Restart the PS5, then send `ploader.elf` again. |
-| Game freezes or closes | Try a longer delay, then `main_thread = false`. If it still does, turn on the verbose log, start the game again and use **Copy last run** on the settings page. |
+| Game freezes or closes | Try a longer delay, then `main_thread = false`. If it still does, turn on the verbose log, start the game again and use **Copy last run** on the settings page. **Download full log** has all runs, if you want to compare them. |
 | Loads but nothing happens | Check that the menu's folder is in `/data` and that the menu is made for your game version. Then try a longer delay, then `full_data_access`. |
 | "The game cannot see the file" | Leave `expose_data` on and check the file name. |
 | "Not a plugin this game can use" | The file is for another console or isn't signed. |

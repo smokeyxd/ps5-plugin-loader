@@ -112,7 +112,8 @@ footer span { color: var(--dim) }
 .tv #why, .tv #game { font-size: 24px }
 .tv #act { font-size: 24px; padding: 6px 28px }
 .tv button:hover, .tv a:hover, .tv input:hover { outline: 3px solid currentColor; outline-offset: 3px }
-.tv #copy { display: none }
+/* It can't copy or download anything */
+.tv #copy, .tv #full { display: none }
 @media (prefers-reduced-motion: reduce) { *, ::before, ::after { transition: none !important } }
 </style>
 </head>
@@ -136,8 +137,9 @@ footer span { color: var(--dim) }
 		</div>
 		<div class="acts">
 			<button class="plain" id="copy">Copy last run</button>
-			<button class="plain" id="clear">Clear log</button>
+			<a class="plain" id="full" href="/log?full" download="ploader.log">Download full log</a>
 			<a class="plain" href="/log">Open log</a>
+			<button class="plain" id="clear">Clear log</button>
 		</div>
 		<div class="line">
 			<div>Let menus change the game's code<p>Most menus need this. If one crashes the game, switch this off and restart the PS5.</p></div>
