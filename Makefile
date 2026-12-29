@@ -4,7 +4,7 @@ else
     $(error PS5_PAYLOAD_SDK is undefined)
 endif
 
-VERSION := 3.0.0
+VERSION := 3.0.1
 
 # The SDK commit, only shown in the log: make SDK=dfcd88c
 SDK     ?= unknown
